@@ -779,6 +779,9 @@ class WebAudioDspEngine {
     if (ctx.state === 'suspended') {
       await ctx.resume();
     }
+    if (this.outputDeviceId) {
+      await this.applySinkId(ctx, this.outputDeviceId);
+    }
     this.stopSource();
     if (!this.masterSplitGain) {
       return { ok: false, error: 'DSPオーディオグラフが初期化されていません' };
