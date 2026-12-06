@@ -133,10 +133,24 @@ function migrateSlot(
   raw: Partial<PipelineSlotState> | undefined,
   fallback: PipelineSlotState
 ): PipelineSlotState {
-  if (!raw) return fallback;
+  if (!raw || typeof raw !== 'object') return fallback;
+  const bandsL = Array.isArray(raw.bandsL) && raw.bandsL.length > 0 ? raw.bandsL : fallback.bandsL;
+  const bandsR = Array.isArray(raw.bandsR) && raw.bandsR.length > 0 ? raw.bandsR : fallback.bandsR;
+  const modules = Array.isArray(raw.modules) ? raw.modules : fallback.modules;
+  const chMode: ChannelMode =
+    raw.chMode === 'L' || raw.chMode === 'R' || raw.chMode === 'L+R' ? raw.chMode : fallback.chMode;
   return {
     ...fallback,
     ...raw,
+    preGainDb: typeof raw.preGainDb === 'number' && Number.isFinite(raw.preGainDb) ? raw.preGainDb : fallback.preGainDb,
+    selectedBandIndex:
+      typeof raw.selectedBandIndex === 'number' && Number.isFinite(raw.selectedBandIndex)
+        ? raw.selectedBandIndex
+        : fallback.selectedBandIndex,
+    chMode,
+    bandsL,
+    bandsR,
+    modules,
     eqLocked: typeof raw.eqLocked === 'boolean' ? raw.eqLocked : false,
     lastEditedChannel: raw.lastEditedChannel === 'R' ? 'R' : 'L',
   };

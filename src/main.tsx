@@ -1,5 +1,59 @@
-import {createRoot} from 'react-dom/client';
+import React from 'react';
+import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 
-createRoot(document.getElementById('root')!).render(<App />);
+interface ErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  ErrorBoundaryState
+> {
+  public state: ErrorBoundaryState = { error: null };
+
+  public static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  private handleResetStorage = () => {
+    try {
+      localStorage.removeItem('acoustic_dsp_console_v1');
+    } catch {
+      // ignore storage errors
+    }
+    window.location.reload();
+  };
+
+  public render() {
+    if (this.state.error) {
+      return (
+        <div className="min-h-screen w-full bg-[#111317] text-[#F2F4F7] flex items-center justify-center p-4">
+          <div className="w-full max-w-[420px] bg-[#16191E] border border-[#232730] rounded-[6px] p-4 flex flex-col gap-3">
+            <div className="text-[13px] font-medium text-[#C99E52]">
+              アプリケーションの初期化に失敗しました
+            </div>
+            <div className="bg-[#0D0F12] rounded-[4px] p-2.5 text-[12px] font-tnum text-[#A1A8B3] break-words">
+              {this.state.error.message || 'Unknown error'}
+            </div>
+            <button
+              type="button"
+              onClick={this.handleResetStorage}
+              className="h-9 px-3.5 rounded-[4px] bg-[#1A313D] border border-[#4FA3C7] text-[12px] font-medium text-[#F2F4F7] self-end whitespace-nowrap"
+            >
+              設定を初期化して再読み込み
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+createRoot(document.getElementById('root')!).render(
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>
+);
