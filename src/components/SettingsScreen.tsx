@@ -1,9 +1,10 @@
 import React, { useRef, useState } from 'react';
-import { Download, RotateCcw, Upload, Volume2, Square, Music } from 'lucide-react';
+import { Download, RefreshCw, RotateCcw, Upload, Volume2, Square, Music } from 'lucide-react';
 import type { AppSettings } from '../types/dsp';
 import type { MonitorSourceType } from '../audio/dspEngine';
 import { ENABLE_DEVELOPER_MODE } from '../config/featureFlags';
-import { DeveloperModePanel } from './DeveloperModePanel';
+import { refreshAppWithCachePurge } from '../utils/cacheReset';
+import { DeveloperModePanel, type AudioEndpointKind } from './DeveloperModePanel';
 
 interface SettingsScreenProps {
   settings: AppSettings;
@@ -20,12 +21,17 @@ interface SettingsScreenProps {
   onRestartEngine: () => void;
   onSelectMonitorSource: (source: MonitorSourceType, file?: File) => void;
   onToggleDevMode: () => void;
-  onChangeDevInputId: (deviceId: string) => void;
-  onSyncDevOutputId: (deviceId: string) => void;
-  onChangeDevOutputDevice: (deviceId: string, label: string) => Promise<{ ok: boolean; error?: string }>;
+  onChangeDevInputId: (selectionKey: string) => void;
+  onSyncDevOutputId: (selectionKey: string) => void;
+  onChangeDevOutputDevice: (
+    deviceId: string,
+    label: string,
+    kind: AudioEndpointKind
+  ) => Promise<{ ok: boolean; resolvedLabel?: string; error?: string }>;
   onStartVirtualInput: (
     deviceId: string,
-    label: string
+    label: string,
+    kind: AudioEndpointKind
   ) => Promise<{ ok: boolean; label?: string; error?: string }>;
   onRefreshEnvDevices: () => void;
 }
@@ -307,17 +313,35 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
         </button>
       </div>
 
+      {/* App Cache Refresh */}
+      <div className="bg-[#16191E] rounded-[6px] p-3.5 flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-[13px] font-medium text-[#F2F4F7]">アプリキャッシュ更新</div>
+          <div className="text-[12px] text-[#A1A8B3] mt-0.5">
+            ブラウザのキャッシュを破棄して最新ビルドを再読み込み（保存済プリセットは保持）
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => void refreshAppWithCachePurge()}
+          className="h-9 px-3.5 rounded-[4px] bg-[#1C2027] hover:bg-[#232730] text-[12px] font-medium text-[#4FA3C7] flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+        >
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>キャッシュ更新</span>
+        </button>
+      </div>
+
       {/* Developer Mode (Removable at Release) */}
       {ENABLE_DEVELOPER_MODE && (
         <DeveloperModePanel
           enabled={devModeEnabled}
           dspEnabled={dspEnabled}
           monitorSource={monitorSource}
-          selectedInputId={devInputId}
-          selectedOutputId={devOutputId}
+          selectedInputKey={devInputId}
+          selectedOutputKey={devOutputId}
           onToggleEnabled={onToggleDevMode}
-          onChangeInputId={onChangeDevInputId}
-          onSyncOutputId={onSyncDevOutputId}
+          onChangeInputKey={onChangeDevInputId}
+          onSyncOutputKey={onSyncDevOutputId}
           onChangeOutputDevice={onChangeDevOutputDevice}
           onStartVirtualInput={onStartVirtualInput}
           onStopInput={() => onSelectMonitorSource('off')}

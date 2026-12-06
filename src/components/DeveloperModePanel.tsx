@@ -5,11 +5,16 @@ import { dspEngine, type MonitorSourceType } from '../audio/dspEngine';
 /**
  * 開発者モード専用パネル（リリース時に削除予定）
  * Windows/OSに登録されている全オーディオ入出力デバイスを自動取得し、
- * 入出力を自由に選択してEQ・FXパイプラインをリアルタイム適用します。
+ * CABLE Input / CABLE Output 等を含む全エンドポイントを自由選択して
+ * EQ・FXパイプラインをリアルタイム適用します。
  */
 
+export type AudioEndpointKind = 'audioinput' | 'audiooutput';
+
 interface RegisteredAudioDevice {
+  selectionKey: string;
   deviceId: string;
+  kind: AudioEndpointKind;
   label: string;
   hasRealLabel: boolean;
 }
@@ -22,29 +27,38 @@ interface DeveloperModePanelProps {
   enabled: boolean;
   dspEnabled: boolean;
   monitorSource: { type: MonitorSourceType; fileName: string | null };
-  selectedInputId: string;
-  selectedOutputId: string;
+  selectedInputKey: string;
+  selectedOutputKey: string;
   onToggleEnabled: () => void;
-  onChangeInputId: (deviceId: string) => void;
-  onSyncOutputId: (deviceId: string) => void;
-  onChangeOutputDevice: (deviceId: string, label: string) => Promise<{ ok: boolean; error?: string }>;
+  onChangeInputKey: (selectionKey: string) => void;
+  onSyncOutputKey: (selectionKey: string) => void;
+  onChangeOutputDevice: (
+    deviceId: string,
+    label: string,
+    kind: AudioEndpointKind
+  ) => Promise<{ ok: boolean; resolvedLabel?: string; error?: string }>;
   onStartVirtualInput: (
     deviceId: string,
-    label: string
+    label: string,
+    kind: AudioEndpointKind
   ) => Promise<{ ok: boolean; label?: string; error?: string }>;
   onStopInput: () => void;
   onDevicesRefreshed?: () => void;
+}
+
+function makeSelectionKey(kind: AudioEndpointKind, deviceId: string): string {
+  return `${kind}:${deviceId}`;
 }
 
 export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
   enabled,
   dspEnabled,
   monitorSource,
-  selectedInputId,
-  selectedOutputId,
+  selectedInputKey,
+  selectedOutputKey,
   onToggleEnabled,
-  onChangeInputId,
-  onSyncOutputId,
+  onChangeInputKey,
+  onSyncOutputKey,
   onChangeOutputDevice,
   onStartVirtualInput,
   onStopInput,
@@ -61,14 +75,14 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
   });
 
   // Stable refs so enumeration/effects never re-trigger parent render loops
-  const selectedInputIdRef = useRef(selectedInputId);
-  selectedInputIdRef.current = selectedInputId;
-  const selectedOutputIdRef = useRef(selectedOutputId);
-  selectedOutputIdRef.current = selectedOutputId;
-  const onChangeInputIdRef = useRef(onChangeInputId);
-  onChangeInputIdRef.current = onChangeInputId;
-  const onSyncOutputIdRef = useRef(onSyncOutputId);
-  onSyncOutputIdRef.current = onSyncOutputId;
+  const selectedInputKeyRef = useRef(selectedInputKey);
+  selectedInputKeyRef.current = selectedInputKey;
+  const selectedOutputKeyRef = useRef(selectedOutputKey);
+  selectedOutputKeyRef.current = selectedOutputKey;
+  const onChangeInputKeyRef = useRef(onChangeInputKey);
+  onChangeInputKeyRef.current = onChangeInputKey;
+  const onSyncOutputKeyRef = useRef(onSyncOutputKey);
+  onSyncOutputKeyRef.current = onSyncOutputKey;
   const onDevicesRefreshedRef = useRef(onDevicesRefreshed);
   onDevicesRefreshedRef.current = onDevicesRefreshed;
   const scanInFlightRef = useRef(false);
@@ -81,6 +95,8 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
         ?.selectAudioOutput === 'function',
     []
   );
+
+  const allEndpoints = useMemo(() => [...inputs, ...outputs], [inputs, outputs]);
 
   const enumerateAudioDevices = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
@@ -97,8 +113,10 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
         const clean = d.label.trim();
         const id = d.deviceId || `unpermitted_in_${idx}`;
         return {
+          selectionKey: makeSelectionKey('audioinput', id),
           deviceId: id,
-          label: clean || `未許可入力デバイス #${idx + 1}`,
+          kind: 'audioinput',
+          label: clean || `未許可録音デバイス #${idx + 1}`,
           hasRealLabel: clean.length > 0,
         };
       });
@@ -107,8 +125,10 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
         const clean = d.label.trim();
         const id = d.deviceId || `unpermitted_out_${idx}`;
         return {
+          selectionKey: makeSelectionKey('audiooutput', id),
           deviceId: id,
-          label: clean || `未許可出力デバイス #${idx + 1}`,
+          kind: 'audiooutput',
+          label: clean || `未許可再生デバイス #${idx + 1}`,
           hasRealLabel: clean.length > 0,
         };
       });
@@ -116,12 +136,32 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       setInputs(mappedIn);
       setOutputs(mappedOut);
 
-      if (mappedIn.length > 0 && !mappedIn.some((d) => d.deviceId === selectedInputIdRef.current)) {
-        onChangeInputIdRef.current(mappedIn[0].deviceId);
+      const combined = [...mappedIn, ...mappedOut];
+
+      if (
+        combined.length > 0 &&
+        !combined.some((d) => d.selectionKey === selectedInputKeyRef.current)
+      ) {
+        const preferredIn =
+          mappedOut.find((d) => /cable\s*input/i.test(d.label)) ??
+          mappedIn.find((d) => /cable\s*output/i.test(d.label)) ??
+          mappedIn[0] ??
+          combined[0];
+        onChangeInputKeyRef.current(preferredIn.selectionKey);
       }
-      if (mappedOut.length > 0 && !mappedOut.some((d) => d.deviceId === selectedOutputIdRef.current)) {
-        onSyncOutputIdRef.current(mappedOut[0].deviceId);
+
+      if (
+        combined.length > 0 &&
+        !combined.some((d) => d.selectionKey === selectedOutputKeyRef.current)
+      ) {
+        const preferredOut =
+          mappedIn.find((d) => /cable\s*output/i.test(d.label)) ??
+          mappedOut.find((d) => /cable\s*input/i.test(d.label)) ??
+          mappedOut[0] ??
+          combined[0];
+        onSyncOutputKeyRef.current(preferredOut.selectionKey);
       }
+
       return { inputs: mappedIn, outputs: mappedOut };
     } catch {
       setStatusMsg({ text: 'OS登録デバイスの取得に失敗しました', isError: true });
@@ -150,7 +190,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       const res = await enumerateAudioDevices();
       onDevicesRefreshedRef.current?.();
       setStatusMsg({
-        text: `全デバイスを取得しました（入力 ${res.inputs.length}件 / 出力 ${res.outputs.length}件）`,
+        text: `Windowsデバイスを取得しました（録音 ${res.inputs.length}件 / 再生 ${res.outputs.length}件）`,
       });
     } catch (err) {
       await enumerateAudioDevices();
@@ -250,18 +290,18 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     const turningOn = !enabled;
     onToggleEnabled();
     if (turningOn) {
-      // Trigger permission + full Windows device scan inside direct user click gesture
       void unlockAndScanAllDevices();
     }
   };
 
-  const handleSelectInput = async (nextId: string) => {
+  const handleSelectInput = async (nextKey: string) => {
     setStatusMsg(null);
-    onChangeInputId(nextId);
-    const chosen = inputs.find((d) => d.deviceId === nextId);
+    onChangeInputKey(nextKey);
+    const chosen = allEndpoints.find((d) => d.selectionKey === nextKey);
     if (isVirtualInputActive && chosen) {
       setSwitchingInput(true);
-      const res = await onStartVirtualInput(chosen.deviceId, chosen.label);
+      const realDeviceId = chosen.deviceId.startsWith('unpermitted_') ? '' : chosen.deviceId;
+      const res = await onStartVirtualInput(realDeviceId, chosen.label, chosen.kind);
       setSwitchingInput(false);
       if (!res.ok) {
         setStatusMsg({
@@ -284,14 +324,15 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       return;
     }
 
-    const chosen = inputs.find((d) => d.deviceId === selectedInputId) ?? inputs[0];
+    const chosen =
+      allEndpoints.find((d) => d.selectionKey === selectedInputKey) ?? inputs[0] ?? outputs[0];
     if (!chosen) {
       await unlockAndScanAllDevices();
       return;
     }
 
     const realDeviceId = chosen.deviceId.startsWith('unpermitted_') ? '' : chosen.deviceId;
-    const res = await onStartVirtualInput(realDeviceId, chosen.label);
+    const res = await onStartVirtualInput(realDeviceId, chosen.label, chosen.kind);
     if (!res.ok) {
       setStatusMsg({
         text: res.error ?? '入力デバイスの開始に失敗しました',
@@ -305,17 +346,18 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     }
   };
 
-  const handleSelectOutput = async (nextId: string) => {
+  const handleSelectOutput = async (nextKey: string) => {
     setStatusMsg(null);
-    const chosen = outputs.find((d) => d.deviceId === nextId);
+    const chosen = allEndpoints.find((d) => d.selectionKey === nextKey);
     if (!chosen) return;
+    onSyncOutputKey(chosen.selectionKey);
     const realDeviceId = chosen.deviceId.startsWith('unpermitted_') ? '' : chosen.deviceId;
-    const res = await onChangeOutputDevice(realDeviceId, chosen.label);
+    const res = await onChangeOutputDevice(realDeviceId, chosen.label, chosen.kind);
     if (!res.ok && res.error) {
       setStatusMsg({ text: res.error, isError: true });
     } else {
       setStatusMsg({
-        text: `出力先を変更しました: ${chosen.label}`,
+        text: `出力先を変更しました: ${res.resolvedLabel ?? chosen.label}`,
       });
     }
   };
@@ -329,9 +371,11 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       const res = await enumerateAudioDevices();
       if (selected.deviceId) {
         const label = selected.label || '選択された出力デバイス';
-        await onChangeOutputDevice(selected.deviceId, label);
+        const key = makeSelectionKey('audiooutput', selected.deviceId);
+        onSyncOutputKey(key);
+        await onChangeOutputDevice(selected.deviceId, label, 'audiooutput');
         setStatusMsg({
-          text: `出力デバイスを追加・選択しました: ${label}（${res.outputs.length}件）`,
+          text: `出力デバイスを追加・選択しました: ${label}（再生 ${res.outputs.length}件）`,
         });
       }
     } catch (err) {
@@ -363,7 +407,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             </span>
           </div>
           <div className="text-[12px] text-[#A1A8B3] mt-0.5">
-            Windows/OS上の全オーディオ入出力デバイスを自動取得・自由選択
+            Windowsの全入出力デバイス（CABLE Input / CABLE Output 等）を自動取得・選択
           </div>
         </div>
         <button
@@ -386,7 +430,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             <div className="flex items-center gap-1.5 text-[12px] text-[#A1A8B3]">
               <Cable className="w-3.5 h-3.5 text-[#4FA3C7] shrink-0" />
               <span className="font-tnum">
-                登録デバイス: 入力 {inputs.length}台 / 出力 {outputs.length}台
+                Windows取得: 録音 {inputs.length}台 / 再生 {outputs.length}台
               </span>
             </div>
             <button
@@ -400,7 +444,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             </button>
           </div>
 
-          {/* Registered Input Device Selector (Hot-switchable while active) */}
+          {/* Registered Input Device Selector (Includes Windows Playback CABLE Input + Recording devices) */}
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="dev-input-device" className="text-[12px] text-[#A1A8B3]">
@@ -413,26 +457,41 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             <div className="flex items-center gap-2">
               <select
                 id="dev-input-device"
-                value={inputs.length > 0 ? selectedInputId : ''}
+                value={allEndpoints.length > 0 ? selectedInputKey : ''}
                 onChange={(e) => void handleSelectInput(e.target.value)}
-                disabled={switchingInput || inputs.length === 0}
+                disabled={switchingInput || allEndpoints.length === 0}
                 className="flex-1 min-w-0 h-9 px-2.5 bg-[#0D0F12] border border-[#232730] focus:border-[#4FA3C7] rounded-[4px] text-[12px] text-[#F2F4F7] outline-none disabled:opacity-60"
               >
-                {inputs.length === 0 ? (
+                {allEndpoints.length === 0 ? (
                   <option value="">入力デバイスが見つかりません</option>
                 ) : (
-                  inputs.map((dev) => (
-                    <option key={dev.deviceId} value={dev.deviceId}>
-                      {dev.label}
-                    </option>
-                  ))
+                  <>
+                    {outputs.length > 0 && (
+                      <optgroup label="Windows 再生 / ケーブル入力 (CABLE Input 等)">
+                        {outputs.map((dev) => (
+                          <option key={dev.selectionKey} value={dev.selectionKey}>
+                            {dev.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {inputs.length > 0 && (
+                      <optgroup label="Windows 録音デバイス">
+                        {inputs.map((dev) => (
+                          <option key={dev.selectionKey} value={dev.selectionKey}>
+                            {dev.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </>
                 )}
               </select>
 
               <button
                 type="button"
                 onClick={() => void handleToggleInputCapture()}
-                disabled={switchingInput || (!isVirtualInputActive && inputs.length === 0)}
+                disabled={switchingInput || (!isVirtualInputActive && allEndpoints.length === 0)}
                 className={`h-9 px-3 rounded-[4px] border text-[12px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors disabled:opacity-40 ${
                   isVirtualInputActive
                     ? 'bg-[#2B2316] border-[#C99E52] text-[#C99E52]'
@@ -454,7 +513,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             </div>
           </div>
 
-          {/* Registered Output Device Selector */}
+          {/* Registered Output Device Selector (Includes Windows Recording CABLE Output + Playback devices) */}
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="dev-output-device" className="text-[12px] text-[#A1A8B3]">
@@ -477,19 +536,36 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             </div>
             <select
               id="dev-output-device"
-              value={outputs.length > 0 ? selectedOutputId : ''}
+              value={allEndpoints.length > 0 ? selectedOutputKey : ''}
               onChange={(e) => void handleSelectOutput(e.target.value)}
-              disabled={!sinkSupported || outputs.length === 0}
+              disabled={!sinkSupported || allEndpoints.length === 0}
               className="w-full h-9 px-2.5 bg-[#0D0F12] border border-[#232730] focus:border-[#4FA3C7] rounded-[4px] text-[12px] text-[#F2F4F7] outline-none disabled:opacity-60"
             >
-              {outputs.length === 0 ? (
-                <option value="">出力デバイスが見つかりません（全デバイス取得を実行してください）</option>
+              {allEndpoints.length === 0 ? (
+                <option value="">
+                  出力デバイスが見つかりません（全デバイス取得を実行してください）
+                </option>
               ) : (
-                outputs.map((dev) => (
-                  <option key={dev.deviceId} value={dev.deviceId}>
-                    {dev.label}
-                  </option>
-                ))
+                <>
+                  {inputs.length > 0 && (
+                    <optgroup label="Windows 録音 / ケーブル出力 (CABLE Output 等)">
+                      {inputs.map((dev) => (
+                        <option key={dev.selectionKey} value={dev.selectionKey}>
+                          {dev.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {outputs.length > 0 && (
+                    <optgroup label="Windows 再生デバイス">
+                      {outputs.map((dev) => (
+                        <option key={dev.selectionKey} value={dev.selectionKey}>
+                          {dev.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </>
               )}
             </select>
           </div>

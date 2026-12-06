@@ -2,6 +2,13 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import {
+  CACHE_VERSION_KEY,
+  ensureLatestCacheVersion,
+  purgeBrowserCaches,
+} from './utils/cacheReset.ts';
+
+ensureLatestCacheVersion();
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -20,10 +27,13 @@ class AppErrorBoundary extends React.Component<
   private handleResetStorage = () => {
     try {
       localStorage.removeItem('acoustic_dsp_console_v1');
+      localStorage.removeItem(CACHE_VERSION_KEY);
     } catch {
       // ignore storage errors
     }
-    window.location.reload();
+    void purgeBrowserCaches().finally(() => {
+      window.location.reload();
+    });
   };
 
   public render() {

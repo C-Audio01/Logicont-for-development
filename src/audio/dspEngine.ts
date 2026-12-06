@@ -764,14 +764,79 @@ class WebAudioDspEngine {
     this.currentSource = 'custom_file';
   }
 
+  private isVirtualCableName(label: string): boolean {
+    return /cable|vb-audio|voicemeeter|virtual|loopback|vaio|hi-fi|vac|ケーブル|ステレオ\s*ミキサー|stereo\s*mix/i.test(
+      label
+    );
+  }
+
+  private normalizeEndpointNameForPair(label: string): string {
+    return label
+      .toLowerCase()
+      .replace(/^(default|communications|既定|通信)\s*[-–:]\s*/i, '')
+      .replace(/\b(input|output|in|out|playback|recording|mic|speaker|speakers)\b/gi, ' ')
+      .replace(/(インプット|アウトプット|入力|出力|再生|録音|スピーカー|マイク)/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  private extractDriverSuffix(label: string): string {
+    const match = label.match(/\(([^()]+)\)\s*$/);
+    return match ? match[1].toLowerCase().trim() : '';
+  }
+
+  private findPairedCableEndpoint(
+    source: { deviceId: string; groupId?: string; label?: string },
+    allDevices: MediaDeviceInfo[],
+    targetKind: 'audioinput' | 'audiooutput'
+  ): MediaDeviceInfo | null {
+    const concrete = allDevices.filter(
+      (d) => d.kind === targetKind && d.deviceId !== 'default' && d.deviceId !== 'communications'
+    );
+    const pool = concrete.length > 0 ? concrete : allDevices.filter((d) => d.kind === targetKind);
+    if (pool.length === 0) return null;
+
+    const srcLabel = source.label ?? '';
+    const srcNorm = this.normalizeEndpointNameForPair(srcLabel);
+    const srcSuffix = this.extractDriverSuffix(srcLabel);
+    const srcIsCable = this.isVirtualCableName(srcLabel);
+
+    if (srcNorm.length > 0) {
+      const exactPair = pool.find((d) => {
+        if (!d.label) return false;
+        const candNorm = this.normalizeEndpointNameForPair(d.label);
+        return candNorm === srcNorm && (srcIsCable || this.isVirtualCableName(d.label));
+      });
+      if (exactPair) return exactPair;
+    }
+
+    if (source.groupId && source.groupId !== 'default') {
+      const groupPair = pool.find((d) => {
+        if (d.groupId !== source.groupId) return false;
+        const candSuffix = this.extractDriverSuffix(d.label);
+        const suffixMatches = Boolean(srcSuffix && candSuffix && srcSuffix === candSuffix);
+        return (srcIsCable || this.isVirtualCableName(d.label)) && (suffixMatches || !srcSuffix);
+      });
+      if (groupPair) return groupPair;
+    }
+
+    if (srcSuffix && srcIsCable) {
+      const suffixPair = pool.find((d) => this.extractDriverSuffix(d.label) === srcSuffix);
+      if (suffixPair) return suffixPair;
+    }
+
+    return null;
+  }
+
   public async startVirtualCableInput(
     deviceId: string,
-    deviceLabel?: string
+    deviceLabel?: string,
+    deviceKind: 'audioinput' | 'audiooutput' = 'audioinput'
   ): Promise<{ ok: boolean; label?: string; error?: string }> {
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices) {
       return {
         ok: false,
-        error: 'このブラウザはオーディオ入力キャプチャ (getUserMedia) に対応していません',
+        error: 'このブラウザはオーディオ入力キャプチャに対応していません',
       };
     }
 
@@ -787,14 +852,92 @@ class WebAudioDspEngine {
       return { ok: false, error: 'DSPオーディオグラフが初期化されていません' };
     }
 
+    let resolvedInputId = deviceId;
+    let displayPrefix = '';
+
+    if (deviceKind === 'audiooutput' && navigator.mediaDevices.enumerateDevices) {
+      try {
+        const allDevices = await navigator.mediaDevices.enumerateDevices();
+        const srcEntry =
+          allDevices.find((d) => d.kind === 'audiooutput' && d.deviceId === deviceId) ?? {
+            deviceId,
+            groupId: '',
+            label: deviceLabel ?? '',
+          };
+        const paired = this.findPairedCableEndpoint(
+          {
+            deviceId: srcEntry.deviceId,
+            groupId: srcEntry.groupId,
+            label: srcEntry.label || deviceLabel,
+          },
+          allDevices,
+          'audioinput'
+        );
+
+        if (paired) {
+          resolvedInputId = paired.deviceId;
+          displayPrefix = `${deviceLabel || srcEntry.label} (← ${paired.label})`;
+        } else if (typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+          const displayStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            },
+          });
+          for (const vt of displayStream.getVideoTracks()) {
+            vt.stop();
+            displayStream.removeTrack(vt);
+          }
+          if (displayStream.getAudioTracks().length === 0) {
+            return {
+              ok: false,
+              error:
+                '選択した再生デバイスに音声トラックがありませんでした（共有時に「システムオーディオを共有」を有効にしてください）',
+            };
+          }
+          const src = ctx.createMediaStreamSource(displayStream);
+          src.connect(this.masterSplitGain);
+          this.mediaStream = displayStream;
+          this.sourceNode = src;
+          const activeLabel = `${deviceLabel || 'システムループバック'} (ループバック)`;
+          this.currentFileName = activeLabel;
+          this.currentSource = 'virtual_cable';
+          return { ok: true, label: activeLabel };
+        } else {
+          return {
+            ok: false,
+            error:
+              '選択された再生デバイスに対応するWindows仮想ケーブル入力 (CABLE Output 等) が見つかりませんでした',
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : '再生デバイスからのループバック取得に失敗しました',
+        };
+      }
+    }
+
+    if (!navigator.mediaDevices.getUserMedia) {
+      return {
+        ok: false,
+        error: 'このブラウザはオーディオ入力キャプチャ (getUserMedia) に対応していません',
+      };
+    }
+
     const buildConstraints = (exact: boolean): MediaTrackConstraints => {
       const c: MediaTrackConstraints = {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
       };
-      if (deviceId && deviceId !== 'default') {
-        c.deviceId = exact ? { exact: deviceId } : { ideal: deviceId };
+      if (resolvedInputId && resolvedInputId !== 'default') {
+        c.deviceId = exact ? { exact: resolvedInputId } : { ideal: resolvedInputId };
       }
       return c;
     };
@@ -812,7 +955,7 @@ class WebAudioDspEngine {
       }
 
       const track = stream.getAudioTracks()[0];
-      const activeLabel = track?.label || deviceLabel || '入力デバイス';
+      const activeLabel = displayPrefix || track?.label || deviceLabel || '入力デバイス';
 
       const src = ctx.createMediaStreamSource(stream);
       src.connect(this.masterSplitGain);
@@ -832,13 +975,65 @@ class WebAudioDspEngine {
     }
   }
 
-  public async setOutputDevice(deviceId: string): Promise<{ ok: boolean; error?: string }> {
-    this.outputDeviceId = deviceId;
+  public async setOutputDevice(
+    deviceId: string,
+    deviceKind: 'audioinput' | 'audiooutput' = 'audiooutput',
+    deviceLabel?: string
+  ): Promise<{ ok: boolean; resolvedLabel?: string; effectiveDeviceId?: string; error?: string }> {
     const ctx = this.ensureContext();
     if (ctx.state === 'suspended') {
       await ctx.resume();
     }
-    return this.applySinkId(ctx, deviceId);
+
+    let targetSinkId = deviceId;
+    let resolvedLabel = deviceLabel;
+
+    if (deviceKind === 'audioinput' && typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
+      try {
+        const allDevices = await navigator.mediaDevices.enumerateDevices();
+        const srcEntry =
+          allDevices.find((d) => d.kind === 'audioinput' && d.deviceId === deviceId) ?? {
+            deviceId,
+            groupId: '',
+            label: deviceLabel ?? '',
+          };
+        const paired = this.findPairedCableEndpoint(
+          {
+            deviceId: srcEntry.deviceId,
+            groupId: srcEntry.groupId,
+            label: srcEntry.label || deviceLabel,
+          },
+          allDevices,
+          'audiooutput'
+        );
+        if (!paired) {
+          return {
+            ok: false,
+            error:
+              '選択された録音デバイスに対応するWindows再生出力 (CABLE Input 等) が見つかりませんでした',
+          };
+        }
+        targetSinkId = paired.deviceId;
+        resolvedLabel = `${deviceLabel || srcEntry.label} (→ ${paired.label})`;
+      } catch (err) {
+        return {
+          ok: false,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Windows出力デバイスの解決に失敗しました',
+        };
+      }
+    }
+
+    this.outputDeviceId = targetSinkId;
+    const res = await this.applySinkId(ctx, targetSinkId);
+    return {
+      ok: res.ok,
+      resolvedLabel,
+      effectiveDeviceId: targetSinkId,
+      error: res.error,
+    };
   }
 
   public isSinkSelectionSupported(): boolean {

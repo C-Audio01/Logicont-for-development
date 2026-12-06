@@ -24,6 +24,7 @@ import { EqScreen } from './components/EqScreen';
 import { FxPipelineScreen } from './components/FxPipelineScreen';
 import { FxLibraryScreen } from './components/FxLibraryScreen';
 import { SettingsScreen } from './components/SettingsScreen';
+import type { AudioEndpointKind } from './components/DeveloperModePanel';
 import { PresetBrowserSheet } from './components/PresetBrowserSheet';
 
 const STORAGE_KEY = 'acoustic_dsp_console_v1';
@@ -336,7 +337,12 @@ export default function App() {
         }
       }
 
-      if (devOutputLabel && devOutputId !== 'default') {
+      const isDefaultOut =
+        !devOutputId ||
+        devOutputId === 'default' ||
+        devOutputId === 'audiooutput:default' ||
+        devOutputId === 'audioinput:default';
+      if (devOutputLabel && !isDefaultOut) {
         deviceLabel = cleanAudioDeviceLabel(devOutputLabel) || deviceLabel;
       }
 
@@ -777,21 +783,23 @@ export default function App() {
 
   const handleChangeDevOutputDevice = async (
     deviceId: string,
-    label: string
-  ): Promise<{ ok: boolean; error?: string }> => {
-    const res = await dspEngine.setOutputDevice(deviceId);
+    label: string,
+    kind: AudioEndpointKind
+  ): Promise<{ ok: boolean; resolvedLabel?: string; error?: string }> => {
+    const res = await dspEngine.setOutputDevice(deviceId, kind, label);
     if (res.ok) {
-      setDevOutputId(deviceId);
-      setDevOutputLabel(deviceId === 'default' || !deviceId ? null : label);
+      const display = res.resolvedLabel ?? label;
+      setDevOutputLabel(deviceId === 'default' || !deviceId ? null : display);
     }
     return res;
   };
 
   const handleStartVirtualInput = async (
     deviceId: string,
-    label: string
+    label: string,
+    kind: AudioEndpointKind
   ): Promise<{ ok: boolean; label?: string; error?: string }> => {
-    const res = await dspEngine.startVirtualCableInput(deviceId, label);
+    const res = await dspEngine.startVirtualCableInput(deviceId, label, kind);
     if (res.ok) {
       dspEngine.updateDspState({
         dspEnabled,
