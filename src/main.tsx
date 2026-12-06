@@ -8,6 +8,12 @@ import {
   purgeBrowserCaches,
 } from './utils/cacheReset.ts';
 
+declare global {
+  interface Window {
+    __ACOUSTIC_DSP_MOUNTED__?: boolean;
+  }
+}
+
 ensureLatestCacheVersion();
 
 interface ErrorBoundaryState {
@@ -62,8 +68,12 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
-createRoot(document.getElementById('root')!).render(
-  <AppErrorBoundary>
-    <App />
-  </AppErrorBoundary>
-);
+const rootContainer = document.getElementById('root');
+if (rootContainer) {
+  window.__ACOUSTIC_DSP_MOUNTED__ = true;
+  createRoot(rootContainer).render(
+    <AppErrorBoundary>
+      <App />
+    </AppErrorBoundary>
+  );
+}

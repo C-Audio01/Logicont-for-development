@@ -19,8 +19,79 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#111317] text-[#F2F4F7] antialiased selection:bg-[#1A313D] selection:text-[#F2F4F7]" style="background-color:#111317;color:#F2F4F7;">
-    <div id="root"></div>
+  <body class="bg-[#111317] text-[#F2F4F7] antialiased selection:bg-[#1A313D] selection:text-[#F2F4F7]" style="margin:0;height:100%;background-color:#111317;color:#F2F4F7;">
+    <div id="root" style="height:100%;"></div>
     <script type="module" src="/src/main.tsx"></script>
+    <script>
+      (function () {
+        var bootErrors = [];
+        function showBootDiagnostic(reason) {
+          if (window.__ACOUSTIC_DSP_MOUNTED__) return;
+          var root = document.getElementById('root');
+          if (!root || root.childElementCount > 0) return;
+
+          var scripts = document.getElementsByTagName('script');
+          var hasRawTsx = false;
+          for (var i = 0; i < scripts.length; i++) {
+            var src = scripts[i].getAttribute('src') || '';
+            if (src.indexOf('/src/main.tsx') !== -1) {
+              hasRawTsx = true;
+              break;
+            }
+          }
+
+          var hasBootError = bootErrors.length > 0;
+          var title = hasRawTsx && !hasBootError
+            ? 'ビルド前のソースファイルが直接配信されています'
+            : 'アプリケーションの起動に失敗しました';
+          var detail = hasRawTsx && !hasBootError
+            ? 'GitHub Pages の Settings → Pages → Source を「GitHub Actions」に変更し、ビルドワークフロー完了後に再読み込みしてください。'
+            : reason || 'スクリプトの読み込みまたは初期化中にエラーが発生しました。';
+
+          root.innerHTML =
+            '<div style="min-height:100%;display:flex;align-items:center;justify-content:center;padding:16px;font-family:sans-serif;background:#111317;color:#F2F4F7;">' +
+              '<div style="width:100%;max-width:440px;background:#16191E;border:1px solid #232730;border-radius:6px;padding:16px;box-sizing:border-box;">' +
+                '<div style="font-size:14px;font-weight:600;color:#C99E52;margin-bottom:8px;">' + title + '</div>' +
+                '<div id="boot-diag-msg" style="background:#0D0F12;border-radius:4px;padding:10px;font-size:12px;line-height:1.5;color:#A1A8B3;word-break:break-word;margin-bottom:12px;"></div>' +
+                '<button id="boot-diag-reset" type="button" style="height:36px;padding:0 14px;border-radius:4px;background:#1A313D;border:1px solid #4FA3C7;color:#F2F4F7;font-size:12px;cursor:pointer;">キャッシュ・設定を初期化して再読み込み</button>' +
+              '</div>' +
+            '</div>';
+
+          var msgEl = document.getElementById('boot-diag-msg');
+          if (msgEl) msgEl.textContent = detail;
+          var btn = document.getElementById('boot-diag-reset');
+          if (btn) {
+            btn.onclick = function () {
+              try {
+                localStorage.removeItem('acoustic_dsp_console_v1');
+                localStorage.removeItem('acoustic_dsp_cache_version');
+              } catch (e) {}
+              location.reload();
+            };
+          }
+        }
+
+        window.addEventListener('error', function (ev) {
+          var msg = (ev && ev.message) || 'Script error';
+          bootErrors.push(msg);
+          if (!window.__ACOUSTIC_DSP_MOUNTED__) {
+            showBootDiagnostic(bootErrors.join(' / '));
+          }
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          var reason = ev && ev.reason;
+          var msg = reason && reason.message ? reason.message : String(reason || 'Unhandled promise rejection');
+          bootErrors.push(msg);
+          if (!window.__ACOUSTIC_DSP_MOUNTED__) {
+            showBootDiagnostic(bootErrors.join(' / '));
+          }
+        });
+        setTimeout(function () {
+          if (!window.__ACOUSTIC_DSP_MOUNTED__) {
+            showBootDiagnostic(bootErrors.join(' / '));
+          }
+        }, 2500);
+      })();
+    </script>
   </body>
 </html>

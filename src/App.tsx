@@ -130,14 +130,32 @@ interface PersistedState {
   settings: AppSettings;
 }
 
+function sanitizeBands(raw: unknown, fallback: EqBand[]): EqBand[] {
+  if (!Array.isArray(raw) || raw.length === 0) return fallback;
+  const valid = raw.filter(
+    (b): b is EqBand =>
+      Boolean(b) &&
+      typeof b === 'object' &&
+      typeof (b as EqBand).freqHz === 'number' &&
+      Number.isFinite((b as EqBand).freqHz) &&
+      typeof (b as EqBand).gainDb === 'number' &&
+      Number.isFinite((b as EqBand).gainDb) &&
+      typeof (b as EqBand).q === 'number' &&
+      Number.isFinite((b as EqBand).q)
+  );
+  return valid.length > 0 ? valid : fallback;
+}
+
 function migrateSlot(
   raw: Partial<PipelineSlotState> | undefined,
   fallback: PipelineSlotState
 ): PipelineSlotState {
   if (!raw || typeof raw !== 'object') return fallback;
-  const bandsL = Array.isArray(raw.bandsL) && raw.bandsL.length > 0 ? raw.bandsL : fallback.bandsL;
-  const bandsR = Array.isArray(raw.bandsR) && raw.bandsR.length > 0 ? raw.bandsR : fallback.bandsR;
-  const modules = Array.isArray(raw.modules) ? raw.modules : fallback.modules;
+  const bandsL = sanitizeBands(raw.bandsL, fallback.bandsL);
+  const bandsR = sanitizeBands(raw.bandsR, fallback.bandsR);
+  const modules = Array.isArray(raw.modules)
+    ? raw.modules.filter((m) => Boolean(m) && typeof m === 'object' && typeof m.type === 'string')
+    : fallback.modules;
   const chMode: ChannelMode =
     raw.chMode === 'L' || raw.chMode === 'R' || raw.chMode === 'L+R' ? raw.chMode : fallback.chMode;
   return {
@@ -234,16 +252,29 @@ function loadInitialState(): PersistedState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    const parsed = JSON.parse(raw) as Partial<PersistedState> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults;
     const rawLongPress = parsed.settings?.longPressMs;
     const validLongPress: 250 | 400 | 600 =
       rawLongPress === 250 || rawLongPress === 400 || rawLongPress === 600 ? rawLongPress : 400;
     const validSampleRate: 48000 | 96000 =
       parsed.settings?.sampleRateHz === 48000 ? 48000 : 96000;
+    const validEqPresets = Array.isArray(parsed.eqPresets)
+      ? parsed.eqPresets.filter(
+          (p): p is EqPreset =>
+            Boolean(p) && typeof p === 'object' && typeof p.name === 'string' && Array.isArray(p.bandsL) && p.bandsL.length > 0
+        )
+      : defaults.eqPresets;
+    const validFxPresets = Array.isArray(parsed.fxPresets)
+      ? parsed.fxPresets.filter(
+          (p): p is FxPreset =>
+            Boolean(p) && typeof p === 'object' && typeof p.name === 'string' && Array.isArray(p.modules)
+        )
+      : defaults.fxPresets;
 
     return {
-      eqPresets: Array.isArray(parsed.eqPresets) ? parsed.eqPresets : defaults.eqPresets,
-      fxPresets: Array.isArray(parsed.fxPresets) ? parsed.fxPresets : defaults.fxPresets,
+      eqPresets: validEqPresets.length > 0 ? validEqPresets : defaults.eqPresets,
+      fxPresets: validFxPresets.length > 0 ? validFxPresets : defaults.fxPresets,
       slotA: migrateSlot(parsed.slotA, defaults.slotA),
       slotB: migrateSlot(parsed.slotB, defaults.slotB),
       abSlot: parsed.abSlot === 'B' ? 'B' : 'A',
@@ -833,7 +864,7 @@ export default function App() {
   };
 
   return (
-    <div className="h-[100dvh] w-full bg-[#111317] text-[#F2F4F7] flex justify-center overflow-hidden">
+    <div className="h-full min-h-0 supports-[height:100dvh]:h-[100dvh] w-full bg-[#111317] text-[#F2F4F7] flex justify-center overflow-hidden">
       <div className="w-full max-w-[1040px] h-full flex flex-col bg-[#111317] lg:border-x lg:border-[#232730]">
         {/* Persistent Top Header (Read-Only Environment Status + A/B & DSP Master) */}
         <header className="h-12 px-3.5 bg-[#16191E] border-b border-[#232730] flex items-center justify-between gap-2 shrink-0">
