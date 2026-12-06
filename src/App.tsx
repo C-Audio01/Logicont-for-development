@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Sliders, Layers, PlusCircle, Settings as SettingsIcon } from 'lucide-react';
 import type {
   AbSlot,
@@ -807,6 +807,10 @@ export default function App() {
     return res;
   };
 
+  const handleRefreshEnvDevices = useCallback(() => {
+    setEnvRefreshTick((t) => t + 1);
+  }, []);
+
   const handleRestartEngine = () => {
     dspEngine.restartEngine();
     dspEngine.updateDspState({
@@ -1042,7 +1046,7 @@ export default function App() {
               onSyncDevOutputId={setDevOutputId}
               onChangeDevOutputDevice={handleChangeDevOutputDevice}
               onStartVirtualInput={handleStartVirtualInput}
-              onRefreshEnvDevices={() => setEnvRefreshTick((t) => t + 1)}
+              onRefreshEnvDevices={handleRefreshEnvDevices}
             />
           )}
         </main>

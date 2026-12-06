@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Cable, Play, RefreshCw, Square } from 'lucide-react';
 import { dspEngine, type MonitorSourceType } from '../audio/dspEngine';
 
@@ -60,6 +60,19 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     outputDb: -60,
   });
 
+  // Stable refs so enumeration/effects never re-trigger parent render loops
+  const selectedInputIdRef = useRef(selectedInputId);
+  selectedInputIdRef.current = selectedInputId;
+  const selectedOutputIdRef = useRef(selectedOutputId);
+  selectedOutputIdRef.current = selectedOutputId;
+  const onChangeInputIdRef = useRef(onChangeInputId);
+  onChangeInputIdRef.current = onChangeInputId;
+  const onSyncOutputIdRef = useRef(onSyncOutputId);
+  onSyncOutputIdRef.current = onSyncOutputId;
+  const onDevicesRefreshedRef = useRef(onDevicesRefreshed);
+  onDevicesRefreshedRef.current = onDevicesRefreshed;
+  const scanInFlightRef = useRef(false);
+
   const sinkSupported = useMemo(() => dspEngine.isSinkSelectionSupported(), []);
   const supportsSelectAudioOutput = useMemo(
     () =>
@@ -103,20 +116,22 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       setInputs(mappedIn);
       setOutputs(mappedOut);
 
-      if (mappedIn.length > 0 && !mappedIn.some((d) => d.deviceId === selectedInputId)) {
-        onChangeInputId(mappedIn[0].deviceId);
+      if (mappedIn.length > 0 && !mappedIn.some((d) => d.deviceId === selectedInputIdRef.current)) {
+        onChangeInputIdRef.current(mappedIn[0].deviceId);
       }
-      if (mappedOut.length > 0 && !mappedOut.some((d) => d.deviceId === selectedOutputId)) {
-        onSyncOutputId(mappedOut[0].deviceId);
+      if (mappedOut.length > 0 && !mappedOut.some((d) => d.deviceId === selectedOutputIdRef.current)) {
+        onSyncOutputIdRef.current(mappedOut[0].deviceId);
       }
       return { inputs: mappedIn, outputs: mappedOut };
     } catch {
       setStatusMsg({ text: 'OS登録デバイスの取得に失敗しました', isError: true });
       return { inputs: [] as RegisteredAudioDevice[], outputs: [] as RegisteredAudioDevice[] };
     }
-  }, [onChangeInputId, onSyncOutputId, selectedInputId, selectedOutputId]);
+  }, []);
 
   const unlockAndScanAllDevices = useCallback(async () => {
+    if (scanInFlightRef.current) return;
+    scanInFlightRef.current = true;
     setScanning(true);
     setStatusMsg(null);
     try {
@@ -133,7 +148,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
         }
       }
       const res = await enumerateAudioDevices();
-      onDevicesRefreshed?.();
+      onDevicesRefreshedRef.current?.();
       setStatusMsg({
         text: `全デバイスを取得しました（入力 ${res.inputs.length}件 / 出力 ${res.outputs.length}件）`,
       });
@@ -147,9 +162,10 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
         isError: true,
       });
     } finally {
+      scanInFlightRef.current = false;
       setScanning(false);
     }
-  }, [enumerateAudioDevices, onDevicesRefreshed]);
+  }, [enumerateAudioDevices]);
 
   // Auto-enumerate when enabled + listen to Windows device hot-plug & permission changes
   useEffect(() => {
@@ -158,7 +174,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     let cancelled = false;
     const init = async () => {
       const res = await enumerateAudioDevices();
-      if (cancelled) return;
+      if (cancelled || scanInFlightRef.current) return;
 
       const needsUnlock =
         res.inputs.some((d) => !d.hasRealLabel) ||
@@ -184,7 +200,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
     const handleDeviceChange = () => {
       void enumerateAudioDevices().then(() => {
-        onDevicesRefreshed?.();
+        onDevicesRefreshedRef.current?.();
       });
     };
     md?.addEventListener?.('devicechange', handleDeviceChange);
@@ -192,7 +208,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     let permStatus: PermissionStatus | null = null;
     const handlePermChange = () => {
       void enumerateAudioDevices().then(() => {
-        onDevicesRefreshed?.();
+        onDevicesRefreshedRef.current?.();
       });
     };
     if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
@@ -211,7 +227,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       md?.removeEventListener?.('devicechange', handleDeviceChange);
       permStatus?.removeEventListener?.('change', handlePermChange);
     };
-  }, [enabled, enumerateAudioDevices, unlockAndScanAllDevices, onDevicesRefreshed]);
+  }, [enabled, enumerateAudioDevices, unlockAndScanAllDevices]);
 
   const isVirtualInputActive = monitorSource.type === 'virtual_cable';
   const isAnySignalActive = monitorSource.type !== 'off';

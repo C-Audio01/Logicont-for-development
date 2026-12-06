@@ -935,7 +935,7 @@ class WebAudioDspEngine {
       if (AudioCtx) {
         const tempCtx = new AudioCtx();
         this.probedSampleRate = tempCtx.sampleRate;
-        void tempCtx.close();
+        void tempCtx.close().catch(() => {});
         return this.probedSampleRate;
       }
     } catch {
