@@ -68,12 +68,18 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
+function MountedApp() {
+  React.useEffect(() => {
+    window.__ACOUSTIC_DSP_MOUNTED__ = true;
+  }, []);
+  return <App />;
+}
+
 const rootContainer = document.getElementById('root');
 if (rootContainer) {
-  window.__ACOUSTIC_DSP_MOUNTED__ = true;
   createRoot(rootContainer).render(
     <AppErrorBoundary>
-      <App />
+      <MountedApp />
     </AppErrorBoundary>
   );
 }
