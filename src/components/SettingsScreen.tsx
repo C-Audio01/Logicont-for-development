@@ -27,7 +27,7 @@ interface SettingsScreenProps {
     deviceId: string,
     label: string,
     kind: AudioEndpointKind
-  ) => Promise<{ ok: boolean; resolvedLabel?: string; error?: string }>;
+  ) => Promise<{ ok: boolean; resolvedLabel?: string; effectiveDeviceId?: string; error?: string }>;
   onStartVirtualInput: (
     deviceId: string,
     label: string,

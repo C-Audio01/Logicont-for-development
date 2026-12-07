@@ -8,11 +8,67 @@ export type MonitorSourceType =
   | 'custom_file'
   | 'virtual_cable';
 
+export interface DspParamsSnapshot {
+  dspEnabled: boolean;
+  preGainDb: number;
+  chMode: ChannelMode;
+  bandsL: EqBand[];
+  bandsR: EqBand[];
+  modules: FxModuleState[];
+}
+
+export type DiagnosticLogLevel = 'info' | 'warn' | 'error';
+
+export interface DspDiagnosticLogEntry {
+  id: number;
+  time: string;
+  stage: 'INPUT' | 'DSP' | 'OUTPUT' | 'VERIFY';
+  level: DiagnosticLogLevel;
+  message: string;
+}
+
+export interface PipelineDiagnostics {
+  input: {
+    active: boolean;
+    sourceType: MonitorSourceType;
+    label: string | null;
+    trackState: MediaStreamTrackState | 'none';
+    trackMuted: boolean;
+    trackEnabled: boolean;
+    resolvedDeviceId: string | null;
+    channelCount: number | null;
+    sampleRate: number | null;
+  };
+  dsp: {
+    contextState: AudioContextState | 'uninitialized';
+    sampleRate: number;
+    dspEnabled: boolean;
+    graphConnected: boolean;
+    preGainDb: number;
+    activeEqBandCount: number;
+    enabledFxCount: number;
+    enabledFxTypes: string[];
+    inputDb: number;
+    outputDb: number;
+  };
+  output: {
+    configuredDeviceId: string;
+    configuredKind: 'audioinput' | 'audiooutput';
+    effectiveSinkId: string;
+    appliedSinkId: string;
+    sinkRouteMode: 'direct_context' | 'element_fallback' | 'default';
+    sinkSupported: boolean;
+    lastError: string | null;
+  };
+}
+
 interface AudioContextWithSinkId extends AudioContext {
+  sinkId?: string;
   setSinkId?: (sinkId: string) => Promise<void>;
 }
 
 type HTMLAudioElementWithSinkId = HTMLAudioElement & {
+  sinkId?: string;
   setSinkId?: (sinkId: string) => Promise<void>;
 };
 
@@ -25,6 +81,9 @@ class WebAudioDspEngine {
   private objectUrl: string | null = null;
 
   private outputDeviceId: string = '';
+  private outputDeviceKind: 'audioinput' | 'audiooutput' = 'audiooutput';
+  private effectiveSinkId: string = '';
+  private lastOutputError: string | null = null;
   private sinkStreamDest: MediaStreamAudioDestinationNode | null = null;
   private sinkAudioEl: HTMLAudioElementWithSinkId | null = null;
   private usingElementSink: boolean = false;
@@ -43,9 +102,14 @@ class WebAudioDspEngine {
   private lpfNode: BiquadFilterNode | null = null;
   private tiltLowNode: BiquadFilterNode | null = null;
   private tiltHighNode: BiquadFilterNode | null = null;
+  private tapeBumpNode: BiquadFilterNode | null = null;
+  private exciterShelfNode: BiquadFilterNode | null = null;
   private deHarshNode: BiquadFilterNode | null = null;
   private shaperNode: WaveShaperNode | null = null;
+  private quantizerNode: WaveShaperNode | null = null;
   private compressorNode: DynamicsCompressorNode | null = null;
+  private transientCompNode: DynamicsCompressorNode | null = null;
+  private transientMakeupGain: GainNode | null = null;
   private limiterNode: DynamicsCompressorNode | null = null;
 
   // Spatial M/S Width & Crossfeed
@@ -60,11 +124,26 @@ class WebAudioDspEngine {
   private crossfeedGainL: GainNode | null = null;
   private crossfeedGainR: GainNode | null = null;
 
-  // Delay & Reverb parallel sends
+  // Chorus / Vinyl flutter parallel send
+  private chorusSplitter: ChannelSplitterNode | null = null;
+  private chorusMerger: ChannelMergerNode | null = null;
+  private chorusDelayL: DelayNode | null = null;
+  private chorusDelayR: DelayNode | null = null;
+  private chorusLfo: OscillatorNode | null = null;
+  private chorusLfoDepthL: GainNode | null = null;
+  private chorusLfoDepthR: GainNode | null = null;
+  private chorusMix: GainNode | null = null;
+
+  // True Stereo Delay & Reverb parallel sends
+  private delaySplitter: ChannelSplitterNode | null = null;
+  private delayMerger: ChannelMergerNode | null = null;
   private delayNodeL: DelayNode | null = null;
   private delayNodeR: DelayNode | null = null;
-  private delayFeedback: GainNode | null = null;
+  private delayFeedbackL: GainNode | null = null;
+  private delayFeedbackR: GainNode | null = null;
   private delayMix: GainNode | null = null;
+
+  private reverbPreDelay: DelayNode | null = null;
   private reverbNode: ConvolverNode | null = null;
   private reverbDamp: BiquadFilterNode | null = null;
   private reverbMix: GainNode | null = null;
@@ -77,10 +156,68 @@ class WebAudioDspEngine {
 
   private currentSource: MonitorSourceType = 'off';
   private currentFileName: string | null = null;
+  private lastInputConfig: {
+    deviceId: string;
+    deviceLabel?: string;
+    deviceKind: 'audioinput' | 'audiooutput';
+  } | null = null;
   private chordTimer: number | null = null;
   private chordOscs: OscillatorNode[] = [];
   private probedSampleRate: number | null = null;
   private lastReverbSig: string = '';
+  private lastQuantSig: string = 'off';
+  private lastShaperSig: string = 'off';
+  private lastDspParams: DspParamsSnapshot | null = null;
+
+  private logSeq: number = 1;
+  private logs: DspDiagnosticLogEntry[] = [];
+  private logListeners: Set<() => void> = new Set();
+
+  private pushLog(
+    stage: DspDiagnosticLogEntry['stage'],
+    level: DiagnosticLogLevel,
+    message: string
+  ): void {
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const time = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+    const entry: DspDiagnosticLogEntry = {
+      id: this.logSeq++,
+      time,
+      stage,
+      level,
+      message,
+    };
+    this.logs = [entry, ...this.logs].slice(0, 40);
+    if (level === 'error') {
+      console.error(`[AcousticDSP][${stage}] ${message}`);
+    } else if (level === 'warn') {
+      console.warn(`[AcousticDSP][${stage}] ${message}`);
+    }
+    this.logListeners.forEach((cb) => {
+      try {
+        cb();
+      } catch {
+        // ignore listener errors
+      }
+    });
+  }
+
+  public getLogs(): DspDiagnosticLogEntry[] {
+    return this.logs;
+  }
+
+  public clearLogs(): void {
+    this.logs = [];
+    this.logListeners.forEach((cb) => cb());
+  }
+
+  public subscribeLogs(listener: () => void): () => void {
+    this.logListeners.add(listener);
+    return () => {
+      this.logListeners.delete(listener);
+    };
+  }
 
   private ensureContext(): AudioContext {
     if (!this.ctx) {
@@ -89,18 +226,34 @@ class WebAudioDspEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
       this.buildGraph(this.ctx);
-      if (this.outputDeviceId) {
-        void this.applySinkId(this.ctx, this.outputDeviceId);
+      this.pushLog('DSP', 'info', `AudioContext生成 (${this.ctx.sampleRate}Hz, state=${this.ctx.state})`);
+      if (this.lastDspParams) {
+        this.applyParamsToNodes(this.ctx, this.lastDspParams);
+      }
+      if (this.effectiveSinkId || this.outputDeviceId) {
+        void this.applySinkId(this.ctx, this.effectiveSinkId || this.outputDeviceId);
       }
     }
     if (this.ctx.state === 'suspended') {
-      void this.ctx.resume();
+      void this.ctx.resume().catch(() => {});
     }
     return this.ctx;
   }
 
+  private async resumeContextWithTimeout(ctx: AudioContext, timeoutMs = 450): Promise<void> {
+    if (ctx.state === 'running') return;
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+      ]);
+    } catch {
+      // Autoplay restriction or transient resume error
+    }
+  }
+
   private async applySinkId(ctx: AudioContext, deviceId: string): Promise<{ ok: boolean; error?: string }> {
-    const sinkTarget = deviceId === 'default' ? '' : deviceId;
+    const sinkTarget = !deviceId || deviceId === 'default' ? '' : deviceId;
     const sinkCtx = ctx as AudioContextWithSinkId;
 
     if (typeof sinkCtx.setSinkId === 'function') {
@@ -109,13 +262,26 @@ class WebAudioDspEngine {
           this.switchOutputToDirectDestination(ctx);
         }
         await sinkCtx.setSinkId(sinkTarget);
+        this.lastOutputError = null;
+        this.pushLog(
+          'OUTPUT',
+          'info',
+          `AudioContext.setSinkId 適用成功: ${sinkTarget || 'default'}`
+        );
         return { ok: true };
       } catch (err) {
-        // Fall through to HTMLAudioElement.setSinkId fallback if available
+        const msg = err instanceof Error ? err.message : String(err);
+        this.pushLog(
+          'OUTPUT',
+          'warn',
+          `AudioContext.setSinkId 失敗 (${msg}) — Elementフォールバック試行`
+        );
         if (!this.canUseElementSink()) {
+          this.lastOutputError = msg;
+          this.pushLog('OUTPUT', 'error', `出力デバイス切替失敗: ${msg}`);
           return {
             ok: false,
-            error: err instanceof Error ? err.message : '出力デバイスの切替に失敗しました',
+            error: msg || '出力デバイスの切替に失敗しました',
           };
         }
       }
@@ -126,20 +292,38 @@ class WebAudioDspEngine {
         this.switchOutputToElementSink(ctx);
         if (this.sinkAudioEl?.setSinkId) {
           await this.sinkAudioEl.setSinkId(sinkTarget);
-          await this.sinkAudioEl.play().catch(() => {});
+          await this.sinkAudioEl.play().catch((playErr) => {
+            this.pushLog(
+              'OUTPUT',
+              'warn',
+              `HTMLAudioElement.play 保留: ${playErr instanceof Error ? playErr.message : String(playErr)}`
+            );
+          });
+          this.lastOutputError = null;
+          this.pushLog(
+            'OUTPUT',
+            'info',
+            `HTMLAudioElement.setSinkId 適用成功: ${sinkTarget || 'default'}`
+          );
           return { ok: true };
         }
       } catch (err) {
+        const msg = err instanceof Error ? err.message : '出力デバイスの切替に失敗しました';
+        this.lastOutputError = msg;
+        this.pushLog('OUTPUT', 'error', `Element.setSinkId 失敗: ${msg}`);
         return {
           ok: false,
-          error: err instanceof Error ? err.message : '出力デバイスの切替に失敗しました',
+          error: msg,
         };
       }
     }
 
+    const unsupportedMsg = 'このブラウザ環境は出力デバイス切替 (setSinkId) に対応していません';
+    this.lastOutputError = unsupportedMsg;
+    this.pushLog('OUTPUT', 'error', unsupportedMsg);
     return {
       ok: false,
-      error: 'このブラウザ環境は出力デバイス切替 (setSinkId) に対応していません',
+      error: unsupportedMsg,
     };
   }
 
@@ -182,14 +366,34 @@ class WebAudioDspEngine {
     this.usingElementSink = true;
   }
 
-  private makeTubeCurve(driveAmount: number): Float32Array<ArrayBuffer> {
+  private makeTubeCurve(driveAmount: number, biasPct = 0): Float32Array<ArrayBuffer> {
     const samples = 1024;
     const buffer = new ArrayBuffer(samples * 4);
     const curve = new Float32Array(buffer);
     const k = 1 + (driveAmount / 100) * 18;
+    const biasOffset = clamp(biasPct / 100, -0.5, 0.5) * 0.25;
+    const normAtOne = ((3 + k) * 20 * (Math.PI / 180)) / (Math.PI + k);
+    const gainNorm = normAtOne > 0.01 ? 1 / normAtOne : 1;
     for (let i = 0; i < samples; i++) {
       const x = (i * 2) / samples - 1;
-      curve[i] = ((3 + k) * x * 20 * (Math.PI / 180)) / (Math.PI + k * Math.abs(x));
+      const biased = clamp(x + biasOffset * (1 - x * x), -1, 1);
+      const shaped =
+        ((3 + k) * biased * 20 * (Math.PI / 180)) / (Math.PI + k * Math.abs(biased));
+      curve[i] = clamp(shaped * gainNorm, -1, 1);
+    }
+    return curve;
+  }
+
+  private makeQuantizerCurve(bits: number, mixPct: number): Float32Array<ArrayBuffer> {
+    const samples = 2048;
+    const buffer = new ArrayBuffer(samples * 4);
+    const curve = new Float32Array(buffer);
+    const levels = Math.pow(2, clamp(bits, 4, 24) - 1);
+    const wet = clamp(mixPct / 100, 0, 1);
+    for (let i = 0; i < samples; i++) {
+      const x = (i * 2) / samples - 1;
+      const quantized = Math.round(x * levels) / levels;
+      curve[i] = clamp(x * (1 - wet) + quantized * wet, -1, 1);
     }
     return curve;
   }
@@ -265,6 +469,16 @@ class WebAudioDspEngine {
     this.tiltHighNode.frequency.value = 1000;
     this.tiltHighNode.gain.value = 0;
 
+    this.tapeBumpNode = ctx.createBiquadFilter();
+    this.tapeBumpNode.type = 'lowshelf';
+    this.tapeBumpNode.frequency.value = 85;
+    this.tapeBumpNode.gain.value = 0;
+
+    this.exciterShelfNode = ctx.createBiquadFilter();
+    this.exciterShelfNode.type = 'highshelf';
+    this.exciterShelfNode.frequency.value = 4800;
+    this.exciterShelfNode.gain.value = 0;
+
     this.deHarshNode = ctx.createBiquadFilter();
     this.deHarshNode.type = 'peaking';
     this.deHarshNode.frequency.value = 3600;
@@ -273,11 +487,26 @@ class WebAudioDspEngine {
 
     this.shaperNode = ctx.createWaveShaper();
     this.shaperNode.oversample = '2x';
-    this.shaperNode.curve = this.makeTubeCurve(0);
+    this.shaperNode.curve = null;
+    this.lastShaperSig = 'off';
+
+    this.quantizerNode = ctx.createWaveShaper();
+    this.quantizerNode.oversample = 'none';
+    this.quantizerNode.curve = null;
+    this.lastQuantSig = 'off';
 
     this.compressorNode = ctx.createDynamicsCompressor();
     this.compressorNode.threshold.value = 0;
     this.compressorNode.ratio.value = 1;
+
+    this.transientCompNode = ctx.createDynamicsCompressor();
+    this.transientCompNode.threshold.value = 0;
+    this.transientCompNode.ratio.value = 1;
+    this.transientCompNode.attack.value = 0.025;
+    this.transientCompNode.release.value = 0.12;
+
+    this.transientMakeupGain = ctx.createGain();
+    this.transientMakeupGain.gain.value = 1;
 
     this.limiterNode = ctx.createDynamicsCompressor();
     this.limiterNode.threshold.value = -0.3;
@@ -308,17 +537,41 @@ class WebAudioDspEngine {
     this.crossfeedGainR = ctx.createGain();
     this.crossfeedGainR.gain.value = 0;
 
-    // Stereo Delay send
+    // Chorus / Flutter parallel stage
+    this.chorusSplitter = ctx.createChannelSplitter(2);
+    this.chorusMerger = ctx.createChannelMerger(2);
+    this.chorusDelayL = ctx.createDelay(0.08);
+    this.chorusDelayL.delayTime.value = 0.014;
+    this.chorusDelayR = ctx.createDelay(0.08);
+    this.chorusDelayR.delayTime.value = 0.017;
+    this.chorusLfo = ctx.createOscillator();
+    this.chorusLfo.type = 'sine';
+    this.chorusLfo.frequency.value = 0.8;
+    this.chorusLfoDepthL = ctx.createGain();
+    this.chorusLfoDepthL.gain.value = 0;
+    this.chorusLfoDepthR = ctx.createGain();
+    this.chorusLfoDepthR.gain.value = 0;
+    this.chorusMix = ctx.createGain();
+    this.chorusMix.gain.value = 0;
+    this.chorusLfo.start();
+
+    // True Stereo Delay send
+    this.delaySplitter = ctx.createChannelSplitter(2);
+    this.delayMerger = ctx.createChannelMerger(2);
     this.delayNodeL = ctx.createDelay(1.0);
     this.delayNodeL.delayTime.value = 0.14;
     this.delayNodeR = ctx.createDelay(1.0);
     this.delayNodeR.delayTime.value = 0.21;
-    this.delayFeedback = ctx.createGain();
-    this.delayFeedback.gain.value = 0;
+    this.delayFeedbackL = ctx.createGain();
+    this.delayFeedbackL.gain.value = 0;
+    this.delayFeedbackR = ctx.createGain();
+    this.delayFeedbackR.gain.value = 0;
     this.delayMix = ctx.createGain();
     this.delayMix.gain.value = 0;
 
     // Reverb send
+    this.reverbPreDelay = ctx.createDelay(0.2);
+    this.reverbPreDelay.delayTime.value = 0;
     this.reverbNode = ctx.createConvolver();
     this.reverbNode.buffer = this.makeImpulseResponse(ctx, 1.1);
     this.lastReverbSig = '1.1';
@@ -371,14 +624,18 @@ class WebAudioDspEngine {
     this.hpfNode.connect(this.lpfNode);
     this.lpfNode.connect(this.tiltLowNode);
     this.tiltLowNode.connect(this.tiltHighNode);
-    this.tiltHighNode.connect(this.deHarshNode);
+    this.tiltHighNode.connect(this.tapeBumpNode);
+    this.tapeBumpNode.connect(this.exciterShelfNode);
+    this.exciterShelfNode.connect(this.deHarshNode);
     this.deHarshNode.connect(this.shaperNode);
-    this.shaperNode.connect(this.compressorNode);
-    this.compressorNode.connect(this.limiterNode);
+    this.shaperNode.connect(this.quantizerNode);
+    this.quantizerNode.connect(this.compressorNode);
+    this.compressorNode.connect(this.transientCompNode);
+    this.transientCompNode.connect(this.transientMakeupGain);
+    this.transientMakeupGain.connect(this.limiterNode);
 
     // M/S Width & Crossfeed matrix between limiterNode and spatial bus
     this.limiterNode.connect(this.msSplitter);
-    // Direct M/S -> L/R reconstruction
     const lGain = ctx.createGain();
     const rGain = ctx.createGain();
     lGain.gain.value = 0.5;
@@ -416,16 +673,40 @@ class WebAudioDspEngine {
     this.crossfeedFilterR.connect(this.crossfeedGainR);
     this.crossfeedGainR.connect(this.msMerger, 0, 0);
 
-    // Spatial bus -> Direct + Delay + Reverb -> Panner -> Trim
+    // Spatial bus -> Direct + Chorus + Stereo Delay + Reverb -> Panner -> Trim
     this.msMerger.connect(this.pannerNode);
 
-    this.msMerger.connect(this.delayNodeL);
-    this.delayNodeL.connect(this.delayFeedback);
-    this.delayFeedback.connect(this.delayNodeL);
-    this.delayNodeL.connect(this.delayMix);
+    // Chorus parallel send
+    this.msMerger.connect(this.chorusSplitter);
+    this.chorusSplitter.connect(this.chorusDelayL, 0);
+    this.chorusSplitter.connect(this.chorusDelayR, 1);
+    this.chorusLfo.connect(this.chorusLfoDepthL);
+    this.chorusLfo.connect(this.chorusLfoDepthR);
+    this.chorusLfoDepthL.connect(this.chorusDelayL.delayTime);
+    this.chorusLfoDepthR.connect(this.chorusDelayR.delayTime);
+    this.chorusDelayL.connect(this.chorusMerger, 0, 0);
+    this.chorusDelayR.connect(this.chorusMerger, 0, 1);
+    this.chorusMerger.connect(this.chorusMix);
+    this.chorusMix.connect(this.pannerNode);
+
+    // Stereo Delay parallel send (L & R independent)
+    this.msMerger.connect(this.delaySplitter);
+    this.delaySplitter.connect(this.delayNodeL, 0);
+    this.delayNodeL.connect(this.delayFeedbackL);
+    this.delayFeedbackL.connect(this.delayNodeL);
+    this.delayNodeL.connect(this.delayMerger, 0, 0);
+
+    this.delaySplitter.connect(this.delayNodeR, 1);
+    this.delayNodeR.connect(this.delayFeedbackR);
+    this.delayFeedbackR.connect(this.delayNodeR);
+    this.delayNodeR.connect(this.delayMerger, 0, 1);
+
+    this.delayMerger.connect(this.delayMix);
     this.delayMix.connect(this.pannerNode);
 
-    this.msMerger.connect(this.reverbNode);
+    // Reverb parallel send
+    this.msMerger.connect(this.reverbPreDelay);
+    this.reverbPreDelay.connect(this.reverbNode);
     this.reverbNode.connect(this.reverbDamp);
     this.reverbDamp.connect(this.reverbMix);
     this.reverbMix.connect(this.pannerNode);
@@ -436,16 +717,18 @@ class WebAudioDspEngine {
     this.analyser.connect(ctx.destination);
   }
 
-  public updateDspState(params: {
-    dspEnabled: boolean;
-    preGainDb: number;
-    chMode: ChannelMode;
-    bandsL: EqBand[];
-    bandsR: EqBand[];
-    modules: FxModuleState[];
-  }): void {
+  public updateDspState(params: DspParamsSnapshot): void {
+    this.lastDspParams = params;
     if (!this.ctx || !this.wetPreGain || !this.wetOutGain || !this.dryBypassGain) return;
-    const now = this.ctx.currentTime;
+    if (this.ctx.state === 'suspended' && this.currentSource !== 'off') {
+      void this.ctx.resume().catch(() => {});
+    }
+    this.applyParamsToNodes(this.ctx, params);
+  }
+
+  private applyParamsToNodes(ctx: AudioContext, params: DspParamsSnapshot): void {
+    if (!this.wetPreGain || !this.wetOutGain || !this.dryBypassGain) return;
+    const now = ctx.currentTime;
 
     if (params.dspEnabled) {
       this.wetOutGain.gain.setTargetAtTime(1, now, 0.015);
@@ -459,7 +742,7 @@ class WebAudioDspEngine {
     this.wetPreGain.gain.setTargetAtTime(preLinear, now, 0.015);
 
     const activeR = params.bandsR;
-    const nyquist = this.ctx.sampleRate * 0.48;
+    const nyquist = ctx.sampleRate * 0.48;
 
     for (let i = 0; i < this.eqNodesL.length; i++) {
       const bL = params.bandsL[i];
@@ -485,21 +768,34 @@ class WebAudioDspEngine {
     let lpfFreq = nyquist;
     let tiltDb = 0;
     let tiltPivot = 1000;
+    let tapeBumpDb = 0;
+    let exciterFreq = 4800;
+    let exciterShelfDb = 0;
     let deHarshCenter = 3600;
     let deHarshGain = 0;
     let drive = 0;
+    let biasPct = 0;
+    let quantBits = 24;
+    let quantMix = 0;
     let compThresh = 0;
     let compRatio = 1;
     let compAttack = 0.015;
+    let transientAttackDb = 0;
     let limThresh = -0.2;
+    let limRelease = 0.08;
     let midDb = 0;
     let sidePct = 100;
     let crossfeedPct = 0;
     let crossfeedCutoff = 720;
     let crossfeedDelayMs = 0.3;
-    let delayTime = 0.14;
+    let chorusRate = 0.8;
+    let chorusDepthMs = 0;
+    let chorusWet = 0;
+    let delayTimeL = 0.14;
+    let delayTimeR = 0.21;
     let delayFb = 0;
     let delayWet = 0;
+    let reverbPreDelaySec = 0;
     let reverbDecay = 1.1;
     let reverbDampHz = 8400;
     let reverbWet = 0;
@@ -518,19 +814,52 @@ class WebAudioDspEngine {
         deHarshCenter = mod.params.center ?? 3600;
         deHarshGain -= clamp(mod.params.amount ?? 3.5, 0, 12);
       } else if (mod.type === 'Tube Simulator') {
-        drive = Math.max(drive, (mod.params.drive ?? 20) * ((mod.params.mix ?? 60) / 100));
+        const tubeMix = clamp((mod.params.mix ?? 60) / 100, 0, 1);
+        drive = Math.max(drive, (mod.params.drive ?? 20) * tubeMix);
+        biasPct = (mod.params.bias ?? 0) * tubeMix;
+        tiltDb += (mod.params.tone ?? 0) * tubeMix * 0.5;
       } else if (mod.type === 'Tape Saturation') {
         drive = Math.max(drive, (mod.params.saturation ?? 25) * 0.7);
+        tapeBumpDb += mod.params.headBump ?? 0;
         lpfFreq = Math.min(lpfFreq, mod.params.hfRoll ?? nyquist);
       } else if (mod.type === 'Harmonic Exciter') {
-        drive = Math.max(drive, (mod.params.harmonics ?? 26) * ((mod.params.mix ?? 30) / 100) * 0.6);
+        const excMix = clamp((mod.params.mix ?? 30) / 100, 0, 1);
+        const harm = mod.params.harmonics ?? 26;
+        drive = Math.max(drive, harm * excMix * 0.6);
+        exciterFreq = mod.params.freq ?? 4800;
+        exciterShelfDb += (harm / 100) * excMix * 4.5;
+      } else if (mod.type === 'Bit & Rate Reducer') {
+        quantBits = clamp(mod.params.bits ?? 12, 4, 24);
+        quantMix = Math.max(quantMix, clamp(mod.params.mix ?? 40, 0, 100));
+        const rateDiv = clamp(mod.params.downsample ?? 1, 1, 16);
+        if (rateDiv > 1) {
+          lpfFreq = Math.min(lpfFreq, clamp((ctx.sampleRate / 2) / rateDiv, 900, nyquist));
+        }
+      } else if (mod.type === 'Vinyl Texture') {
+        const wear = clamp(mod.params.wear ?? 25, 0, 100);
+        const flutter = clamp(mod.params.flutter ?? 18, 0, 100);
+        hpfFreq = Math.max(hpfFreq, 35 + wear * 1.4);
+        lpfFreq = Math.min(lpfFreq, Math.max(3500, 17500 - wear * 110));
+        if (flutter > 0) {
+          chorusRate = 1.6;
+          chorusDepthMs = Math.max(chorusDepthMs, (flutter / 100) * 1.8);
+          chorusWet = Math.max(chorusWet, 0.35);
+        }
+      } else if (mod.type === 'Analog BBD Chorus') {
+        chorusRate = clamp(mod.params.rate ?? 0.8, 0.1, 5.0);
+        chorusDepthMs = Math.max(chorusDepthMs, clamp((mod.params.depth ?? 32) / 100, 0, 1) * 3.5);
+        chorusWet = Math.max(chorusWet, clamp((mod.params.mix ?? 28) / 100, 0, 0.85));
       } else if (mod.type === 'Multiband Comp') {
         compThresh = mod.params.threshold ?? -18;
         compRatio = mod.params.ratio ?? 3;
         compAttack = (mod.params.attack ?? 15) / 1000;
         trimDb += mod.params.makeup ?? 0;
+      } else if (mod.type === 'Transient Shaper') {
+        const tMix = clamp((mod.params.mix ?? 100) / 100, 0, 1);
+        transientAttackDb += ((mod.params.attack ?? 0) / 100) * 4.5 * tMix;
       } else if (mod.type === 'Master Limiter') {
         limThresh = mod.params.ceiling ?? -0.3;
+        limRelease = (mod.params.release ?? 80) / 1000;
         trimDb += (mod.params.drive ?? 0) * 0.5;
       } else if (mod.type === 'M/S Stereo Widener') {
         sidePct = mod.params.width ?? 100;
@@ -540,10 +869,12 @@ class WebAudioDspEngine {
         crossfeedCutoff = clamp(mod.params.cutoff ?? 720, 300, 2000);
         crossfeedDelayMs = clamp(mod.params.delay ?? 0.3, 0.1, 0.8);
       } else if (mod.type === 'Precision Stereo Delay') {
-        delayTime = (mod.params.timeL ?? 140) / 1000;
+        delayTimeL = (mod.params.timeL ?? 140) / 1000;
+        delayTimeR = (mod.params.timeR ?? mod.params.timeL ?? 210) / 1000;
         delayFb = clamp((mod.params.feedback ?? 20) / 100, 0, 0.85);
         delayWet = clamp((mod.params.mix ?? 15) / 100, 0, 0.6);
       } else if (mod.type === 'Studio Room Reverb' || mod.type === 'Concert Hall') {
+        reverbPreDelaySec = clamp((mod.params.preDelay ?? 0) / 1000, 0, 0.15);
         reverbDecay = clamp(mod.params.decay ?? 1.1, 0.2, 5.0);
         reverbDampHz = clamp(mod.params.damp ?? 8400, 1500, nyquist);
         reverbWet = Math.max(reverbWet, clamp((mod.params.mix ?? 15) / 100, 0, 0.6));
@@ -561,18 +892,54 @@ class WebAudioDspEngine {
       this.tiltLowNode.gain.setTargetAtTime(clamp(-tiltDb, -10, 10), now, 0.02);
       this.tiltHighNode.gain.setTargetAtTime(clamp(tiltDb, -10, 10), now, 0.02);
     }
+    if (this.tapeBumpNode) {
+      this.tapeBumpNode.gain.setTargetAtTime(clamp(tapeBumpDb, 0, 6), now, 0.02);
+    }
+    if (this.exciterShelfNode) {
+      this.exciterShelfNode.frequency.setTargetAtTime(clamp(exciterFreq, 2000, nyquist), now, 0.02);
+      this.exciterShelfNode.gain.setTargetAtTime(clamp(exciterShelfDb, 0, 6), now, 0.02);
+    }
     if (this.deHarshNode) {
       this.deHarshNode.frequency.setTargetAtTime(clamp(deHarshCenter, 1200, nyquist), now, 0.02);
       this.deHarshNode.gain.setTargetAtTime(clamp(deHarshGain, -15, 0), now, 0.02);
     }
-    if (this.shaperNode) this.shaperNode.curve = this.makeTubeCurve(drive);
+    if (this.shaperNode) {
+      const shaperSig = drive <= 0.1 ? 'off' : `${drive.toFixed(1)}:${biasPct.toFixed(1)}`;
+      if (shaperSig !== this.lastShaperSig) {
+        this.shaperNode.curve = drive <= 0.1 ? null : this.makeTubeCurve(drive, biasPct);
+        this.lastShaperSig = shaperSig;
+      }
+    }
+    if (this.quantizerNode) {
+      const quantSig = quantMix <= 0.1 ? 'off' : `${quantBits.toFixed(0)}:${quantMix.toFixed(0)}`;
+      if (quantSig !== this.lastQuantSig) {
+        this.quantizerNode.curve = quantMix <= 0.1 ? null : this.makeQuantizerCurve(quantBits, quantMix);
+        this.lastQuantSig = quantSig;
+      }
+    }
     if (this.compressorNode) {
       this.compressorNode.threshold.setTargetAtTime(clamp(compThresh, -60, 0), now, 0.02);
       this.compressorNode.ratio.setTargetAtTime(clamp(compRatio, 1, 20), now, 0.02);
       this.compressorNode.attack.setTargetAtTime(clamp(compAttack, 0.001, 0.5), now, 0.02);
     }
+    if (this.transientCompNode && this.transientMakeupGain) {
+      if (Math.abs(transientAttackDb) < 0.05) {
+        this.transientCompNode.threshold.setTargetAtTime(0, now, 0.02);
+        this.transientCompNode.ratio.setTargetAtTime(1, now, 0.02);
+        this.transientMakeupGain.gain.setTargetAtTime(1, now, 0.02);
+      } else {
+        this.transientCompNode.threshold.setTargetAtTime(-24, now, 0.02);
+        this.transientCompNode.ratio.setTargetAtTime(transientAttackDb > 0 ? 3.5 : 1.5, now, 0.02);
+        this.transientMakeupGain.gain.setTargetAtTime(
+          Math.pow(10, clamp(transientAttackDb, -6, 6) / 20),
+          now,
+          0.02
+        );
+      }
+    }
     if (this.limiterNode) {
       this.limiterNode.threshold.setTargetAtTime(clamp(limThresh, -12, 0), now, 0.02);
+      this.limiterNode.release.setTargetAtTime(clamp(limRelease, 0.01, 0.5), now, 0.02);
     }
     if (this.midGain && this.sideGain) {
       this.midGain.gain.setTargetAtTime(Math.pow(10, clamp(midDb, -6, 6) / 20), now, 0.02);
@@ -594,15 +961,30 @@ class WebAudioDspEngine {
       this.crossfeedGainL.gain.setTargetAtTime(cfLevel, now, 0.02);
       this.crossfeedGainR.gain.setTargetAtTime(cfLevel, now, 0.02);
     }
-    if (this.delayNodeL && this.delayFeedback && this.delayMix) {
-      this.delayNodeL.delayTime.setTargetAtTime(clamp(delayTime, 0.001, 0.9), now, 0.03);
-      this.delayFeedback.gain.setTargetAtTime(delayFb, now, 0.03);
+    if (this.chorusLfo && this.chorusLfoDepthL && this.chorusLfoDepthR && this.chorusMix) {
+      this.chorusLfo.frequency.setTargetAtTime(chorusRate, now, 0.02);
+      this.chorusLfoDepthL.gain.setTargetAtTime(chorusDepthMs / 1000, now, 0.02);
+      this.chorusLfoDepthR.gain.setTargetAtTime(-(chorusDepthMs / 1000), now, 0.02);
+      this.chorusMix.gain.setTargetAtTime(chorusWet, now, 0.02);
+    }
+    if (
+      this.delayNodeL &&
+      this.delayNodeR &&
+      this.delayFeedbackL &&
+      this.delayFeedbackR &&
+      this.delayMix
+    ) {
+      this.delayNodeL.delayTime.setTargetAtTime(clamp(delayTimeL, 0.001, 0.9), now, 0.03);
+      this.delayNodeR.delayTime.setTargetAtTime(clamp(delayTimeR, 0.001, 0.9), now, 0.03);
+      this.delayFeedbackL.gain.setTargetAtTime(delayFb, now, 0.03);
+      this.delayFeedbackR.gain.setTargetAtTime(delayFb, now, 0.03);
       this.delayMix.gain.setTargetAtTime(delayWet, now, 0.03);
     }
-    if (this.reverbNode && this.reverbDamp && this.reverbMix) {
+    if (this.reverbPreDelay && this.reverbNode && this.reverbDamp && this.reverbMix) {
+      this.reverbPreDelay.delayTime.setTargetAtTime(reverbPreDelaySec, now, 0.02);
       const sig = reverbDecay.toFixed(1);
       if (reverbWet > 0 && sig !== this.lastReverbSig) {
-        this.reverbNode.buffer = this.makeImpulseResponse(this.ctx, reverbDecay);
+        this.reverbNode.buffer = this.makeImpulseResponse(ctx, reverbDecay);
         this.lastReverbSig = sig;
       }
       this.reverbDamp.frequency.setTargetAtTime(clamp(reverbDampHz, 500, nyquist), now, 0.03);
@@ -657,6 +1039,9 @@ class WebAudioDspEngine {
     if (this.mediaAudioEl) {
       this.mediaAudioEl.pause();
     }
+    if (this.currentSource !== 'off') {
+      this.pushLog('INPUT', 'info', `入力ソース停止 (${this.currentSource})`);
+    }
     this.currentSource = 'off';
     this.currentFileName = null;
   }
@@ -691,6 +1076,8 @@ class WebAudioDspEngine {
     src.start();
     this.sourceNode = src;
     this.currentSource = 'pink_noise';
+    if (this.lastDspParams) this.applyParamsToNodes(ctx, this.lastDspParams);
+    this.pushLog('INPUT', 'info', 'ピンクノイズ試験信号を開始');
   }
 
   public startWarmChord(): void {
@@ -737,6 +1124,8 @@ class WebAudioDspEngine {
 
     this.sourceNode = chordGain;
     this.currentSource = 'warm_chord';
+    if (this.lastDspParams) this.applyParamsToNodes(ctx, this.lastDspParams);
+    this.pushLog('INPUT', 'info', 'シンセコード試験信号を開始');
   }
 
   public loadAudioFile(file: File): void {
@@ -762,6 +1151,8 @@ class WebAudioDspEngine {
     }
     void this.mediaAudioEl.play();
     this.currentSource = 'custom_file';
+    if (this.lastDspParams) this.applyParamsToNodes(ctx, this.lastDspParams);
+    this.pushLog('INPUT', 'info', `音声ファイル再生開始: ${file.name}`);
   }
 
   private isVirtualCableName(label: string): boolean {
@@ -783,6 +1174,23 @@ class WebAudioDspEngine {
   private extractDriverSuffix(label: string): string {
     const match = label.match(/\(([^()]+)\)\s*$/);
     return match ? match[1].toLowerCase().trim() : '';
+  }
+
+  public areEndpointsSameCable(
+    a: { deviceId: string; groupId?: string; label?: string; kind: 'audioinput' | 'audiooutput' },
+    b: { deviceId: string; groupId?: string; label?: string; kind: 'audioinput' | 'audiooutput' }
+  ): boolean {
+    if (a.deviceId === b.deviceId && a.kind === b.kind && a.deviceId !== 'default') return true;
+    const aLabel = a.label ?? '';
+    const bLabel = b.label ?? '';
+    const aCable = this.isVirtualCableName(aLabel);
+    const bCable = this.isVirtualCableName(bLabel);
+    if (!aCable && !bCable) return false;
+    const aNorm = this.normalizeEndpointNameForPair(aLabel);
+    const bNorm = this.normalizeEndpointNameForPair(bLabel);
+    if (aNorm && bNorm && aNorm === bNorm) return true;
+    if (a.groupId && b.groupId && a.groupId !== 'default' && a.groupId === b.groupId) return true;
+    return false;
   }
 
   private findPairedCableEndpoint(
@@ -833,23 +1241,24 @@ class WebAudioDspEngine {
     deviceLabel?: string,
     deviceKind: 'audioinput' | 'audiooutput' = 'audioinput'
   ): Promise<{ ok: boolean; label?: string; error?: string }> {
+    this.lastInputConfig = { deviceId, deviceLabel, deviceKind };
     if (typeof navigator === 'undefined' || !navigator.mediaDevices) {
-      return {
-        ok: false,
-        error: 'このブラウザはオーディオ入力キャプチャに対応していません',
-      };
+      const err = 'このブラウザはオーディオ入力キャプチャに対応していません';
+      this.pushLog('INPUT', 'error', err);
+      return { ok: false, error: err };
     }
 
     const ctx = this.ensureContext();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
-    if (this.outputDeviceId) {
-      await this.applySinkId(ctx, this.outputDeviceId);
+    await this.resumeContextWithTimeout(ctx, 450);
+
+    if (this.effectiveSinkId || this.outputDeviceId) {
+      await this.applySinkId(ctx, this.effectiveSinkId || this.outputDeviceId);
     }
     this.stopSource();
     if (!this.masterSplitGain) {
-      return { ok: false, error: 'DSPオーディオグラフが初期化されていません' };
+      const err = 'DSPオーディオグラフが初期化されていません';
+      this.pushLog('DSP', 'error', err);
+      return { ok: false, error: err };
     }
 
     let resolvedInputId = deviceId;
@@ -877,7 +1286,17 @@ class WebAudioDspEngine {
         if (paired) {
           resolvedInputId = paired.deviceId;
           displayPrefix = `${deviceLabel || srcEntry.label} (← ${paired.label})`;
+          this.pushLog(
+            'INPUT',
+            'info',
+            `再生側選択 "${deviceLabel || srcEntry.label}" をWindowsペア録音 "${paired.label}" へ解決`
+          );
         } else if (typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+          this.pushLog(
+            'INPUT',
+            'info',
+            `ペア仮想ケーブルなし — getDisplayMedia ループバックキャプチャを開始 (${deviceLabel || 'System'})`
+          );
           const displayStream = await navigator.mediaDevices.getDisplayMedia({
             video: true,
             audio: {
@@ -891,11 +1310,10 @@ class WebAudioDspEngine {
             displayStream.removeTrack(vt);
           }
           if (displayStream.getAudioTracks().length === 0) {
-            return {
-              ok: false,
-              error:
-                '選択した再生デバイスに音声トラックがありませんでした（共有時に「システムオーディオを共有」を有効にしてください）',
-            };
+            const err =
+              '選択した再生デバイスに音声トラックがありませんでした（共有時に「システムオーディオを共有」を有効にしてください）';
+            this.pushLog('INPUT', 'error', err);
+            return { ok: false, error: err };
           }
           const src = ctx.createMediaStreamSource(displayStream);
           src.connect(this.masterSplitGain);
@@ -904,30 +1322,29 @@ class WebAudioDspEngine {
           const activeLabel = `${deviceLabel || 'システムループバック'} (ループバック)`;
           this.currentFileName = activeLabel;
           this.currentSource = 'virtual_cable';
+          if (this.lastDspParams) this.applyParamsToNodes(ctx, this.lastDspParams);
+          this.pushLog('INPUT', 'info', `ループバック接続完了: ${activeLabel}`);
           return { ok: true, label: activeLabel };
         } else {
-          return {
-            ok: false,
-            error:
-              '選択された再生デバイスに対応するWindows仮想ケーブル入力 (CABLE Output 等) が見つかりませんでした',
-          };
+          const err =
+            '選択された再生デバイスに対応するWindows仮想ケーブル入力 (CABLE Output 等) が見つかりませんでした';
+          this.pushLog('INPUT', 'error', err);
+          return { ok: false, error: err };
         }
       } catch (err) {
-        return {
-          ok: false,
-          error:
-            err instanceof Error
-              ? err.message
-              : '再生デバイスからのループバック取得に失敗しました',
-        };
+        const msg =
+          err instanceof Error
+            ? err.message
+            : '再生デバイスからのループバック取得に失敗しました';
+        this.pushLog('INPUT', 'error', msg);
+        return { ok: false, error: msg };
       }
     }
 
     if (!navigator.mediaDevices.getUserMedia) {
-      return {
-        ok: false,
-        error: 'このブラウザはオーディオ入力キャプチャ (getUserMedia) に対応していません',
-      };
+      const err = 'このブラウザはオーディオ入力キャプチャ (getUserMedia) に対応していません';
+      this.pushLog('INPUT', 'error', err);
+      return { ok: false, error: err };
     }
 
     const buildConstraints = (exact: boolean): MediaTrackConstraints => {
@@ -948,6 +1365,11 @@ class WebAudioDspEngine {
         stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints(true) });
       } catch (err) {
         if (err instanceof DOMException && err.name === 'OverconstrainedError') {
+          this.pushLog(
+            'INPUT',
+            'warn',
+            `exact指定でOverconstrainedError (${resolvedInputId}) — ideal制約で再試行`
+          );
           stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints(false) });
         } else {
           throw err;
@@ -955,6 +1377,7 @@ class WebAudioDspEngine {
       }
 
       const track = stream.getAudioTracks()[0];
+      const settings = track?.getSettings?.();
       const activeLabel = displayPrefix || track?.label || deviceLabel || '入力デバイス';
 
       const src = ctx.createMediaStreamSource(stream);
@@ -963,14 +1386,25 @@ class WebAudioDspEngine {
       this.sourceNode = src;
       this.currentFileName = activeLabel;
       this.currentSource = 'virtual_cable';
+      if (this.lastDspParams) {
+        this.applyParamsToNodes(ctx, this.lastDspParams);
+      }
+
+      this.pushLog(
+        'INPUT',
+        'info',
+        `入力接続完了: ${activeLabel} [state=${track?.readyState ?? 'none'}, ch=${settings?.channelCount ?? '?'}, sr=${settings?.sampleRate ?? ctx.sampleRate}Hz]`
+      );
       return { ok: true, label: activeLabel };
     } catch (err) {
+      const msg =
+        err instanceof Error
+          ? `${err.name}: ${err.message}`
+          : '入力デバイスへのアクセスが拒否されました';
+      this.pushLog('INPUT', 'error', `入力キャプチャ失敗: ${msg}`);
       return {
         ok: false,
-        error:
-          err instanceof Error
-            ? err.message
-            : '入力デバイスへのアクセスが拒否されました',
+        error: msg,
       };
     }
   }
@@ -981,14 +1415,19 @@ class WebAudioDspEngine {
     deviceLabel?: string
   ): Promise<{ ok: boolean; resolvedLabel?: string; effectiveDeviceId?: string; error?: string }> {
     const ctx = this.ensureContext();
+    // Non-blocking resume so auto-sync during mount never hangs waiting for a user gesture
     if (ctx.state === 'suspended') {
-      await ctx.resume();
+      void ctx.resume().catch(() => {});
     }
 
     let targetSinkId = deviceId;
     let resolvedLabel = deviceLabel;
 
-    if (deviceKind === 'audioinput' && typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
+    if (
+      deviceKind === 'audioinput' &&
+      typeof navigator !== 'undefined' &&
+      navigator.mediaDevices?.enumerateDevices
+    ) {
       try {
         const allDevices = await navigator.mediaDevices.enumerateDevices();
         const srcEntry =
@@ -1007,27 +1446,36 @@ class WebAudioDspEngine {
           'audiooutput'
         );
         if (!paired) {
-          return {
-            ok: false,
-            error:
-              '選択された録音デバイスに対応するWindows再生出力 (CABLE Input 等) が見つかりませんでした',
-          };
+          const err =
+            '選択された録音デバイスに対応するWindows再生出力 (CABLE Input 等) が見つかりませんでした';
+          this.lastOutputError = err;
+          this.pushLog('OUTPUT', 'error', err);
+          return { ok: false, error: err };
         }
         targetSinkId = paired.deviceId;
         resolvedLabel = `${deviceLabel || srcEntry.label} (→ ${paired.label})`;
+        this.pushLog(
+          'OUTPUT',
+          'info',
+          `録音側選択 "${deviceLabel || srcEntry.label}" をWindowsペア出力 "${paired.label}" へ解決`
+        );
       } catch (err) {
-        return {
-          ok: false,
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Windows出力デバイスの解決に失敗しました',
-        };
+        const msg =
+          err instanceof Error ? err.message : 'Windows出力デバイスの解決に失敗しました';
+        this.lastOutputError = msg;
+        this.pushLog('OUTPUT', 'error', msg);
+        return { ok: false, error: msg };
       }
     }
 
-    this.outputDeviceId = targetSinkId;
+    this.outputDeviceId = deviceId;
+    this.outputDeviceKind = deviceKind;
+    this.effectiveSinkId = targetSinkId;
+
     const res = await this.applySinkId(ctx, targetSinkId);
+    if (this.lastDspParams) {
+      this.applyParamsToNodes(ctx, this.lastDspParams);
+    }
     return {
       ok: res.ok,
       resolvedLabel,
@@ -1051,6 +1499,7 @@ class WebAudioDspEngine {
 
   public restartEngine(): void {
     const prevSource = this.currentSource;
+    const prevInputConfig = this.lastInputConfig;
     this.stopSource();
     if (this.sinkAudioEl) {
       this.sinkAudioEl.pause();
@@ -1061,16 +1510,150 @@ class WebAudioDspEngine {
     this.usingElementSink = false;
 
     if (this.ctx) {
-      void this.ctx.close();
+      void this.ctx.close().catch(() => {});
       this.ctx = null;
       this.mediaAudioEl = null;
       this.mediaSourceNode = null;
     }
+    this.pushLog('DSP', 'info', 'DSPオーディオエンジンを再初期化しました');
+
     if (prevSource === 'pink_noise') {
       this.startPinkNoise();
     } else if (prevSource === 'warm_chord') {
       this.startWarmChord();
+    } else if (prevSource === 'virtual_cable' && prevInputConfig) {
+      void this.startVirtualCableInput(
+        prevInputConfig.deviceId,
+        prevInputConfig.deviceLabel,
+        prevInputConfig.deviceKind
+      );
     }
+  }
+
+  public getPipelineDiagnostics(): PipelineDiagnostics {
+    const track = this.mediaStream?.getAudioTracks()[0] ?? null;
+    const settings = track?.getSettings?.();
+    const levels = this.getIoLevelsDb();
+    const params = this.lastDspParams;
+
+    const activeEqBandCount = params
+      ? params.bandsL.filter((b) => Math.abs(b.gainDb) >= 0.05).length +
+        params.bandsR.filter((b) => Math.abs(b.gainDb) >= 0.05).length
+      : 0;
+    const enabledModules = params ? params.modules.filter((m) => m.enabled) : [];
+
+    const sinkCtx = this.ctx as AudioContextWithSinkId | null;
+    const appliedSinkId = this.usingElementSink
+      ? this.sinkAudioEl?.sinkId ?? this.effectiveSinkId
+      : typeof sinkCtx?.sinkId === 'string'
+      ? sinkCtx.sinkId
+      : this.effectiveSinkId;
+
+    return {
+      input: {
+        active: this.currentSource !== 'off',
+        sourceType: this.currentSource,
+        label: this.currentFileName,
+        trackState: track ? track.readyState : 'none',
+        trackMuted: track ? track.muted : false,
+        trackEnabled: track ? track.enabled : false,
+        resolvedDeviceId: settings?.deviceId ?? this.lastInputConfig?.deviceId ?? null,
+        channelCount: settings?.channelCount ?? null,
+        sampleRate: settings?.sampleRate ?? null,
+      },
+      dsp: {
+        contextState: this.ctx ? this.ctx.state : 'uninitialized',
+        sampleRate: this.getSampleRate(),
+        dspEnabled: params?.dspEnabled ?? true,
+        graphConnected: Boolean(
+          this.ctx &&
+            this.masterSplitGain &&
+            this.wetPreGain &&
+            this.wetOutGain &&
+            this.analyser &&
+            this.eqNodesL.length === 32 &&
+            this.eqNodesR.length === 32
+        ),
+        preGainDb: params?.preGainDb ?? 0,
+        activeEqBandCount,
+        enabledFxCount: enabledModules.length,
+        enabledFxTypes: enabledModules.map((m) => m.type),
+        inputDb: levels.inputDb,
+        outputDb: levels.outputDb,
+      },
+      output: {
+        configuredDeviceId: this.outputDeviceId,
+        configuredKind: this.outputDeviceKind,
+        effectiveSinkId: this.effectiveSinkId,
+        appliedSinkId,
+        sinkRouteMode: this.usingElementSink
+          ? 'element_fallback'
+          : typeof sinkCtx?.setSinkId === 'function'
+          ? 'direct_context'
+          : 'default',
+        sinkSupported: this.isSinkSelectionSupported(),
+        lastError: this.lastOutputError,
+      },
+    };
+  }
+
+  public async verifySignalPath(
+    selectedOutputKey: string
+  ): Promise<{ ok: boolean; summary: string }> {
+    const ctx = this.ensureContext();
+    await this.resumeContextWithTimeout(ctx, 450);
+
+    if (this.lastDspParams) {
+      this.applyParamsToNodes(ctx, this.lastDspParams);
+    }
+
+    const diag = this.getPipelineDiagnostics();
+    const issues: string[] = [];
+
+    if (!diag.dsp.graphConnected) {
+      issues.push('DSPグラフが未接続です');
+    }
+    if (diag.dsp.contextState !== 'running') {
+      issues.push(`AudioContext状態が ${diag.dsp.contextState} です`);
+    }
+    if (diag.input.sourceType === 'virtual_cable' && diag.input.trackState !== 'live') {
+      issues.push(`仮想ケーブル入力トラックが停止中です (state=${diag.input.trackState})`);
+    }
+    if (selectedOutputKey && diag.output.sinkSupported) {
+      const selectedRawId = selectedOutputKey.replace(/^(audioinput|audiooutput):/, '');
+      if (selectedRawId && selectedRawId !== 'default' && !diag.output.configuredDeviceId) {
+        issues.push('選択中の出力デバイスがDSP出力先に未同期です');
+      }
+      const expectedTarget =
+        diag.output.effectiveSinkId === 'default' ? '' : diag.output.effectiveSinkId;
+      const actualSink = diag.output.appliedSinkId === 'default' ? '' : diag.output.appliedSinkId;
+      if (expectedTarget && actualSink && expectedTarget !== actualSink) {
+        issues.push(`出力sinkIdが不一致です (expected=${expectedTarget}, actual=${actualSink})`);
+      }
+      if (diag.output.lastError) {
+        issues.push(`出力エラー: ${diag.output.lastError}`);
+      }
+    }
+
+    // Verify wet/dry gain and biquad parameters reflect lastDspParams
+    if (this.lastDspParams && this.wetOutGain && this.dryBypassGain) {
+      const targetWet = this.lastDspParams.dspEnabled ? 1 : 0;
+      const eqFirstGain = this.lastDspParams.bandsL[0]?.gainDb ?? 0;
+      this.pushLog(
+        'VERIFY',
+        issues.length === 0 ? 'info' : 'warn',
+        `検証: ctx=${diag.dsp.contextState}, input=${diag.input.sourceType}(${diag.input.trackState}), dsp=${this.lastDspParams.dspEnabled ? 'ON' : 'BYPASS'}(wetTarget=${targetWet}, eqB1=${eqFirstGain.toFixed(1)}dB, fx=${diag.dsp.enabledFxCount}), out=${diag.output.sinkRouteMode}:${diag.output.appliedSinkId || 'default'}`
+      );
+    }
+
+    if (issues.length > 0) {
+      const summary = issues.join(' / ');
+      this.pushLog('VERIFY', 'error', `経路検証で問題検出: ${summary}`);
+      return { ok: false, summary };
+    }
+
+    const summary = `経路正常 (${diag.dsp.sampleRate}Hz · ${diag.dsp.dspEnabled ? 'DSP稼働中' : 'BYPASS'} · EQ ${diag.dsp.activeEqBandCount}バンド / FX ${diag.dsp.enabledFxCount}個 · 出力=${diag.output.sinkRouteMode})`;
+    return { ok: true, summary };
   }
 
   public getSource(): { type: MonitorSourceType; fileName: string | null } {

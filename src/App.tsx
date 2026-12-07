@@ -418,7 +418,7 @@ export default function App() {
     dspEngine.updateDspState({
       dspEnabled,
       preGainDb: currentSlot.preGainDb,
-      chMode: 'L',
+      chMode: currentSlot.chMode,
       bandsL: currentSlot.bandsL,
       bandsR: currentSlot.bandsR,
       modules: currentSlot.modules,
@@ -426,6 +426,7 @@ export default function App() {
   }, [
     dspEnabled,
     currentSlot.preGainDb,
+    currentSlot.chMode,
     currentSlot.bandsL,
     currentSlot.bandsR,
     currentSlot.modules,
@@ -816,7 +817,7 @@ export default function App() {
     deviceId: string,
     label: string,
     kind: AudioEndpointKind
-  ): Promise<{ ok: boolean; resolvedLabel?: string; error?: string }> => {
+  ): Promise<{ ok: boolean; resolvedLabel?: string; effectiveDeviceId?: string; error?: string }> => {
     const res = await dspEngine.setOutputDevice(deviceId, kind, label);
     if (res.ok) {
       const display = res.resolvedLabel ?? label;
@@ -835,7 +836,7 @@ export default function App() {
       dspEngine.updateDspState({
         dspEnabled,
         preGainDb: currentSlot.preGainDb,
-        chMode: 'L',
+        chMode: currentSlot.chMode,
         bandsL: currentSlot.bandsL,
         bandsR: currentSlot.bandsR,
         modules: currentSlot.modules,
@@ -855,7 +856,7 @@ export default function App() {
     dspEngine.updateDspState({
       dspEnabled,
       preGainDb: currentSlot.preGainDb,
-      chMode: 'L',
+      chMode: currentSlot.chMode,
       bandsL: currentSlot.bandsL,
       bandsR: currentSlot.bandsR,
       modules: currentSlot.modules,
