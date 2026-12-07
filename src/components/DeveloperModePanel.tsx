@@ -812,6 +812,9 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
                   {diagnostics.input.channelCount
                     ? ` · ${diagnostics.input.channelCount}ch`
                     : ''}
+                  {diagnostics.input.sampleRate
+                    ? ` · ${(diagnostics.input.sampleRate / 1000).toFixed(1).replace(/\.0$/, '')}kHz`
+                    : ''}
                 </div>
               </div>
 

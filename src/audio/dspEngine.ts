@@ -111,6 +111,9 @@ class WebAudioDspEngine {
   private transientCompNode: DynamicsCompressorNode | null = null;
   private transientMakeupGain: GainNode | null = null;
   private limiterNode: DynamicsCompressorNode | null = null;
+  private dynamicsBypassGain: GainNode | null = null;
+  private dynamicsWetGain: GainNode | null = null;
+  private dynamicsActive: boolean = false;
 
   // Spatial M/S Width & Crossfeed
   private msSplitter: ChannelSplitterNode | null = null;
@@ -219,16 +222,31 @@ class WebAudioDspEngine {
     };
   }
 
-  private ensureContext(): AudioContext {
+  private createAudioContextInstance(preferredSampleRate?: number): AudioContext {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (preferredSampleRate && preferredSampleRate > 0) {
+      try {
+        return new AudioCtx({ sampleRate: preferredSampleRate, latencyHint: 'playback' });
+      } catch {
+        // Browser rejected explicit sampleRate; fall back to system rate
+      }
+    }
+    try {
+      return new AudioCtx({ latencyHint: 'playback' });
+    } catch {
+      return new AudioCtx();
+    }
+  }
+
+  private ensureContext(preferredSampleRate?: number): AudioContext {
     if (!this.ctx) {
-      const AudioCtx =
-        window.AudioContext ||
-        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx();
+      this.ctx = this.createAudioContextInstance(preferredSampleRate);
       this.buildGraph(this.ctx);
       this.pushLog('DSP', 'info', `AudioContext生成 (${this.ctx.sampleRate}Hz, state=${this.ctx.state})`);
       if (this.lastDspParams) {
-        this.applyParamsToNodes(this.ctx, this.lastDspParams);
+        this.applyParamsToNodes(this.ctx, this.lastDspParams, true);
       }
       if (this.effectiveSinkId || this.outputDeviceId) {
         void this.applySinkId(this.ctx, this.effectiveSinkId || this.outputDeviceId);
@@ -421,6 +439,8 @@ class WebAudioDspEngine {
 
     this.dryBypassGain = ctx.createGain();
     this.dryBypassGain.gain.value = 0;
+    this.dryBypassGain.channelCount = 2;
+    this.dryBypassGain.channelCountMode = 'explicit';
 
     this.wetPreGain = ctx.createGain();
     this.wetPreGain.gain.value = 1;
@@ -429,6 +449,8 @@ class WebAudioDspEngine {
 
     this.wetOutGain = ctx.createGain();
     this.wetOutGain.gain.value = 1;
+    this.wetOutGain.channelCount = 2;
+    this.wetOutGain.channelCountMode = 'explicit';
 
     this.splitter = ctx.createChannelSplitter(2);
     this.merger = ctx.createChannelMerger(2);
@@ -451,13 +473,18 @@ class WebAudioDspEngine {
       return f;
     });
 
+    // Initialize HPF/LPF as 0dB peaking (exact H(z)=1 unity pass-through) until an FX module enables them
     this.hpfNode = ctx.createBiquadFilter();
-    this.hpfNode.type = 'highpass';
-    this.hpfNode.frequency.value = 15;
+    this.hpfNode.type = 'peaking';
+    this.hpfNode.frequency.value = 24;
+    this.hpfNode.Q.value = 0.707;
+    this.hpfNode.gain.value = 0;
 
     this.lpfNode = ctx.createBiquadFilter();
-    this.lpfNode.type = 'lowpass';
+    this.lpfNode.type = 'peaking';
     this.lpfNode.frequency.value = 20000;
+    this.lpfNode.Q.value = 0.707;
+    this.lpfNode.gain.value = 0;
 
     this.tiltLowNode = ctx.createBiquadFilter();
     this.tiltLowNode.type = 'lowshelf';
@@ -497,10 +524,12 @@ class WebAudioDspEngine {
 
     this.compressorNode = ctx.createDynamicsCompressor();
     this.compressorNode.threshold.value = 0;
+    this.compressorNode.knee.value = 6;
     this.compressorNode.ratio.value = 1;
 
     this.transientCompNode = ctx.createDynamicsCompressor();
     this.transientCompNode.threshold.value = 0;
+    this.transientCompNode.knee.value = 6;
     this.transientCompNode.ratio.value = 1;
     this.transientCompNode.attack.value = 0.025;
     this.transientCompNode.release.value = 0.12;
@@ -509,10 +538,22 @@ class WebAudioDspEngine {
     this.transientMakeupGain.gain.value = 1;
 
     this.limiterNode = ctx.createDynamicsCompressor();
-    this.limiterNode.threshold.value = -0.3;
-    this.limiterNode.ratio.value = 20;
+    this.limiterNode.threshold.value = 0;
+    this.limiterNode.knee.value = 0;
+    this.limiterNode.ratio.value = 1;
     this.limiterNode.attack.value = 0.002;
     this.limiterNode.release.value = 0.08;
+
+    this.dynamicsBypassGain = ctx.createGain();
+    this.dynamicsBypassGain.gain.value = 1;
+    this.dynamicsBypassGain.channelCount = 2;
+    this.dynamicsBypassGain.channelCountMode = 'explicit';
+
+    this.dynamicsWetGain = ctx.createGain();
+    this.dynamicsWetGain.gain.value = 0;
+    this.dynamicsWetGain.channelCount = 2;
+    this.dynamicsWetGain.channelCountMode = 'explicit';
+    this.dynamicsActive = false;
 
     // Crossfeed + Width stage
     this.msSplitter = ctx.createChannelSplitter(2);
@@ -629,13 +670,19 @@ class WebAudioDspEngine {
     this.exciterShelfNode.connect(this.deHarshNode);
     this.deHarshNode.connect(this.shaperNode);
     this.shaperNode.connect(this.quantizerNode);
-    this.quantizerNode.connect(this.compressorNode);
+
+    // Parallel bypass around DynamicsCompressorNodes so unused Comp/Transient/Limiter adds 0 lookahead & 0 soft-knee distortion
+    this.quantizerNode.connect(this.dynamicsBypassGain);
+    this.dynamicsBypassGain.connect(this.msSplitter);
+
+    this.quantizerNode.connect(this.dynamicsWetGain);
+    this.dynamicsWetGain.connect(this.compressorNode);
     this.compressorNode.connect(this.transientCompNode);
     this.transientCompNode.connect(this.transientMakeupGain);
     this.transientMakeupGain.connect(this.limiterNode);
-
-    // M/S Width & Crossfeed matrix between limiterNode and spatial bus
     this.limiterNode.connect(this.msSplitter);
+
+    // M/S Width & Crossfeed matrix between dynamics stage and spatial bus
     const lGain = ctx.createGain();
     const rGain = ctx.createGain();
     lGain.gain.value = 0.5;
@@ -726,20 +773,28 @@ class WebAudioDspEngine {
     this.applyParamsToNodes(this.ctx, params);
   }
 
-  private applyParamsToNodes(ctx: AudioContext, params: DspParamsSnapshot): void {
+  private setParam(param: AudioParam, value: number, now: number, tau: number, immediate: boolean): void {
+    if (immediate || now < 0.05) {
+      param.setValueAtTime(value, now);
+    } else {
+      param.setTargetAtTime(value, now, tau);
+    }
+  }
+
+  private applyParamsToNodes(ctx: AudioContext, params: DspParamsSnapshot, immediate = false): void {
     if (!this.wetPreGain || !this.wetOutGain || !this.dryBypassGain) return;
     const now = ctx.currentTime;
 
     if (params.dspEnabled) {
-      this.wetOutGain.gain.setTargetAtTime(1, now, 0.015);
-      this.dryBypassGain.gain.setTargetAtTime(0, now, 0.015);
+      this.setParam(this.wetOutGain.gain, 1, now, 0.015, immediate);
+      this.setParam(this.dryBypassGain.gain, 0, now, 0.015, immediate);
     } else {
-      this.wetOutGain.gain.setTargetAtTime(0, now, 0.015);
-      this.dryBypassGain.gain.setTargetAtTime(1, now, 0.015);
+      this.setParam(this.wetOutGain.gain, 0, now, 0.015, immediate);
+      this.setParam(this.dryBypassGain.gain, 1, now, 0.015, immediate);
     }
 
     const preLinear = Math.pow(10, clamp(params.preGainDb, -24, 12) / 20);
-    this.wetPreGain.gain.setTargetAtTime(preLinear, now, 0.015);
+    this.setParam(this.wetPreGain.gain, preLinear, now, 0.015, immediate);
 
     const activeR = params.bandsR;
     const nyquist = ctx.sampleRate * 0.48;
@@ -763,7 +818,9 @@ class WebAudioDspEngine {
       }
     }
 
-    // Apply active FX modules
+    // Apply active FX modules (inactive stages remain strictly unity / bypassed)
+    let hpfActive = false;
+    let lpfActive = false;
     let hpfFreq = 15;
     let lpfFreq = nyquist;
     let tiltDb = 0;
@@ -777,11 +834,14 @@ class WebAudioDspEngine {
     let biasPct = 0;
     let quantBits = 24;
     let quantMix = 0;
+    let compActive = false;
     let compThresh = 0;
     let compRatio = 1;
     let compAttack = 0.015;
+    let transientActive = false;
     let transientAttackDb = 0;
-    let limThresh = -0.2;
+    let limiterActive = false;
+    let limThresh = 0;
     let limRelease = 0.08;
     let midDb = 0;
     let sidePct = 100;
@@ -805,8 +865,13 @@ class WebAudioDspEngine {
     for (const mod of params.modules) {
       if (!mod.enabled) continue;
       if (mod.type === 'Subsonic HPF / LPF') {
+        hpfActive = true;
         hpfFreq = Math.max(hpfFreq, mod.params.hpf ?? 24);
-        lpfFreq = Math.min(lpfFreq, mod.params.lpf ?? nyquist);
+        const targetLpf = mod.params.lpf ?? nyquist;
+        if (targetLpf < nyquist) {
+          lpfActive = true;
+          lpfFreq = Math.min(lpfFreq, targetLpf);
+        }
       } else if (mod.type === 'Tilt Tone Control') {
         tiltDb += mod.params.tilt ?? 0;
         tiltPivot = mod.params.pivot ?? 1000;
@@ -821,7 +886,11 @@ class WebAudioDspEngine {
       } else if (mod.type === 'Tape Saturation') {
         drive = Math.max(drive, (mod.params.saturation ?? 25) * 0.7);
         tapeBumpDb += mod.params.headBump ?? 0;
-        lpfFreq = Math.min(lpfFreq, mod.params.hfRoll ?? nyquist);
+        const hfRoll = mod.params.hfRoll ?? nyquist;
+        if (hfRoll < nyquist) {
+          lpfActive = true;
+          lpfFreq = Math.min(lpfFreq, hfRoll);
+        }
       } else if (mod.type === 'Harmonic Exciter') {
         const excMix = clamp((mod.params.mix ?? 30) / 100, 0, 1);
         const harm = mod.params.harmonics ?? 26;
@@ -833,13 +902,18 @@ class WebAudioDspEngine {
         quantMix = Math.max(quantMix, clamp(mod.params.mix ?? 40, 0, 100));
         const rateDiv = clamp(mod.params.downsample ?? 1, 1, 16);
         if (rateDiv > 1) {
+          lpfActive = true;
           lpfFreq = Math.min(lpfFreq, clamp((ctx.sampleRate / 2) / rateDiv, 900, nyquist));
         }
       } else if (mod.type === 'Vinyl Texture') {
         const wear = clamp(mod.params.wear ?? 25, 0, 100);
         const flutter = clamp(mod.params.flutter ?? 18, 0, 100);
-        hpfFreq = Math.max(hpfFreq, 35 + wear * 1.4);
-        lpfFreq = Math.min(lpfFreq, Math.max(3500, 17500 - wear * 110));
+        if (wear > 0) {
+          hpfActive = true;
+          lpfActive = true;
+          hpfFreq = Math.max(hpfFreq, 35 + wear * 1.4);
+          lpfFreq = Math.min(lpfFreq, Math.max(3500, 17500 - wear * 110));
+        }
         if (flutter > 0) {
           chorusRate = 1.6;
           chorusDepthMs = Math.max(chorusDepthMs, (flutter / 100) * 1.8);
@@ -850,6 +924,7 @@ class WebAudioDspEngine {
         chorusDepthMs = Math.max(chorusDepthMs, clamp((mod.params.depth ?? 32) / 100, 0, 1) * 3.5);
         chorusWet = Math.max(chorusWet, clamp((mod.params.mix ?? 28) / 100, 0, 0.85));
       } else if (mod.type === 'Multiband Comp') {
+        compActive = true;
         compThresh = mod.params.threshold ?? -18;
         compRatio = mod.params.ratio ?? 3;
         compAttack = (mod.params.attack ?? 15) / 1000;
@@ -857,7 +932,11 @@ class WebAudioDspEngine {
       } else if (mod.type === 'Transient Shaper') {
         const tMix = clamp((mod.params.mix ?? 100) / 100, 0, 1);
         transientAttackDb += ((mod.params.attack ?? 0) / 100) * 4.5 * tMix;
+        if (Math.abs(transientAttackDb) >= 0.05) {
+          transientActive = true;
+        }
       } else if (mod.type === 'Master Limiter') {
+        limiterActive = true;
         limThresh = mod.params.ceiling ?? -0.3;
         limRelease = (mod.params.release ?? 80) / 1000;
         trimDb += (mod.params.drive ?? 0) * 0.5;
@@ -884,8 +963,24 @@ class WebAudioDspEngine {
       }
     }
 
-    if (this.hpfNode) this.hpfNode.frequency.setTargetAtTime(clamp(hpfFreq, 15, nyquist), now, 0.02);
-    if (this.lpfNode) this.lpfNode.frequency.setTargetAtTime(clamp(lpfFreq, 500, nyquist), now, 0.02);
+    if (this.hpfNode) {
+      if (hpfActive) {
+        if (this.hpfNode.type !== 'highpass') this.hpfNode.type = 'highpass';
+        this.setParam(this.hpfNode.frequency, clamp(hpfFreq, 15, nyquist), now, 0.02, immediate);
+      } else {
+        if (this.hpfNode.type !== 'peaking') this.hpfNode.type = 'peaking';
+        this.setParam(this.hpfNode.gain, 0, now, 0.01, immediate);
+      }
+    }
+    if (this.lpfNode) {
+      if (lpfActive) {
+        if (this.lpfNode.type !== 'lowpass') this.lpfNode.type = 'lowpass';
+        this.setParam(this.lpfNode.frequency, clamp(lpfFreq, 500, nyquist), now, 0.02, immediate);
+      } else {
+        if (this.lpfNode.type !== 'peaking') this.lpfNode.type = 'peaking';
+        this.setParam(this.lpfNode.gain, 0, now, 0.01, immediate);
+      }
+    }
     if (this.tiltLowNode && this.tiltHighNode) {
       this.tiltLowNode.frequency.setTargetAtTime(clamp(tiltPivot, 200, 4000), now, 0.02);
       this.tiltHighNode.frequency.setTargetAtTime(clamp(tiltPivot, 200, 4000), now, 0.02);
@@ -917,13 +1012,24 @@ class WebAudioDspEngine {
         this.lastQuantSig = quantSig;
       }
     }
+
+    const anyDynamics = compActive || transientActive || limiterActive;
+    this.dynamicsActive = anyDynamics;
+    if (this.dynamicsBypassGain && this.dynamicsWetGain) {
+      this.setParam(this.dynamicsBypassGain.gain, anyDynamics ? 0 : 1, now, 0.015, immediate);
+      this.setParam(this.dynamicsWetGain.gain, anyDynamics ? 1 : 0, now, 0.015, immediate);
+    }
     if (this.compressorNode) {
-      this.compressorNode.threshold.setTargetAtTime(clamp(compThresh, -60, 0), now, 0.02);
-      this.compressorNode.ratio.setTargetAtTime(clamp(compRatio, 1, 20), now, 0.02);
+      this.compressorNode.threshold.setTargetAtTime(
+        compActive ? clamp(compThresh, -60, 0) : 0,
+        now,
+        0.02
+      );
+      this.compressorNode.ratio.setTargetAtTime(compActive ? clamp(compRatio, 1, 20) : 1, now, 0.02);
       this.compressorNode.attack.setTargetAtTime(clamp(compAttack, 0.001, 0.5), now, 0.02);
     }
     if (this.transientCompNode && this.transientMakeupGain) {
-      if (Math.abs(transientAttackDb) < 0.05) {
+      if (!transientActive) {
         this.transientCompNode.threshold.setTargetAtTime(0, now, 0.02);
         this.transientCompNode.ratio.setTargetAtTime(1, now, 0.02);
         this.transientMakeupGain.gain.setTargetAtTime(1, now, 0.02);
@@ -938,7 +1044,13 @@ class WebAudioDspEngine {
       }
     }
     if (this.limiterNode) {
-      this.limiterNode.threshold.setTargetAtTime(clamp(limThresh, -12, 0), now, 0.02);
+      this.limiterNode.knee.setTargetAtTime(0, now, 0.01);
+      this.limiterNode.threshold.setTargetAtTime(
+        limiterActive ? clamp(limThresh, -12, 0) : 0,
+        now,
+        0.02
+      );
+      this.limiterNode.ratio.setTargetAtTime(limiterActive ? 20 : 1, now, 0.02);
       this.limiterNode.release.setTargetAtTime(clamp(limRelease, 0.01, 0.5), now, 0.02);
     }
     if (this.midGain && this.sideGain) {
@@ -1347,14 +1459,18 @@ class WebAudioDspEngine {
       return { ok: false, error: err };
     }
 
-    const buildConstraints = (exact: boolean): MediaTrackConstraints => {
-      const c: MediaTrackConstraints = {
+    const buildConstraints = (mode: 'raw_stereo' | 'raw_basic' | 'ideal'): MediaTrackConstraints => {
+      const c: MediaTrackConstraints & { voiceIsolation?: boolean } = {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
+        channelCount: { ideal: 2 },
       };
+      if (mode === 'raw_stereo') {
+        c.voiceIsolation = false;
+      }
       if (resolvedInputId && resolvedInputId !== 'default') {
-        c.deviceId = exact ? { exact: resolvedInputId } : { ideal: resolvedInputId };
+        c.deviceId = mode === 'ideal' ? { ideal: resolvedInputId } : { exact: resolvedInputId };
       }
       return c;
     };
@@ -1362,15 +1478,23 @@ class WebAudioDspEngine {
     try {
       let stream: MediaStream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints(true) });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints('raw_stereo') });
       } catch (err) {
         if (err instanceof DOMException && err.name === 'OverconstrainedError') {
           this.pushLog(
             'INPUT',
             'warn',
-            `exact指定でOverconstrainedError (${resolvedInputId}) — ideal制約で再試行`
+            `制約再試行 (${resolvedInputId}): ${(err as OverconstrainedError).constraint || 'OverconstrainedError'}`
           );
-          stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints(false) });
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints('raw_basic') });
+          } catch (err2) {
+            if (err2 instanceof DOMException && err2.name === 'OverconstrainedError') {
+              stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints('ideal') });
+            } else {
+              throw err2;
+            }
+          }
         } else {
           throw err;
         }
@@ -1380,20 +1504,58 @@ class WebAudioDspEngine {
       const settings = track?.getSettings?.();
       const activeLabel = displayPrefix || track?.label || deviceLabel || '入力デバイス';
 
-      const src = ctx.createMediaStreamSource(stream);
+      // Align AudioContext sampleRate to captured input stream to eliminate SRC/clock drift on VB-Cable
+      const trackSr = settings?.sampleRate;
+      let activeCtx = ctx;
+      if (trackSr && trackSr > 0 && activeCtx.sampleRate !== trackSr) {
+        this.pushLog(
+          'DSP',
+          'info',
+          `入力サンプルレート (${trackSr}Hz) に合わせてAudioContextを再構築 (旧=${activeCtx.sampleRate}Hz)`
+        );
+        if (this.sinkAudioEl) {
+          this.sinkAudioEl.pause();
+          this.sinkAudioEl.srcObject = null;
+          this.sinkAudioEl = null;
+        }
+        this.sinkStreamDest = null;
+        this.usingElementSink = false;
+        void activeCtx.close().catch(() => {});
+        this.ctx = null;
+        activeCtx = this.ensureContext(trackSr);
+        await this.resumeContextWithTimeout(activeCtx, 450);
+        if (this.effectiveSinkId || this.outputDeviceId) {
+          await this.applySinkId(activeCtx, this.effectiveSinkId || this.outputDeviceId);
+        }
+        if (activeCtx.sampleRate !== trackSr) {
+          this.pushLog(
+            'DSP',
+            'warn',
+            `ブラウザがAudioContext=${activeCtx.sampleRate}Hzを維持 (入力=${trackSr}Hz) — リサンプリング発生の可能性`
+          );
+        }
+      }
+
+      if (!this.masterSplitGain) {
+        const err = 'DSPオーディオグラフが初期化されていません';
+        this.pushLog('DSP', 'error', err);
+        return { ok: false, error: err };
+      }
+
+      const src = activeCtx.createMediaStreamSource(stream);
       src.connect(this.masterSplitGain);
       this.mediaStream = stream;
       this.sourceNode = src;
       this.currentFileName = activeLabel;
       this.currentSource = 'virtual_cable';
       if (this.lastDspParams) {
-        this.applyParamsToNodes(ctx, this.lastDspParams);
+        this.applyParamsToNodes(activeCtx, this.lastDspParams, true);
       }
 
       this.pushLog(
         'INPUT',
         'info',
-        `入力接続完了: ${activeLabel} [state=${track?.readyState ?? 'none'}, ch=${settings?.channelCount ?? '?'}, sr=${settings?.sampleRate ?? ctx.sampleRate}Hz]`
+        `入力接続完了: ${activeLabel} [state=${track?.readyState ?? 'none'}, ch=${settings?.channelCount ?? '?'}, inSR=${settings?.sampleRate ?? '?'}Hz, dspSR=${activeCtx.sampleRate}Hz]`
       );
       return { ok: true, label: activeLabel };
     } catch (err) {
@@ -1661,7 +1823,7 @@ class WebAudioDspEngine {
   }
 
   public getGainReductionDb(): number {
-    if (!this.compressorNode || !this.limiterNode) return 0;
+    if (!this.dynamicsActive || !this.compressorNode || !this.limiterNode) return 0;
     const compGr = Math.abs(this.compressorNode.reduction || 0);
     const limGr = Math.abs(this.limiterNode.reduction || 0);
     return Math.min(24, compGr + limGr);
