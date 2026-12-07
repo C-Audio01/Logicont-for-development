@@ -27,6 +27,40 @@ export interface DspDiagnosticLogEntry {
   message: string;
 }
 
+export interface AppliedInputConstraints {
+  deviceId: string | null;
+  channelCount: number | null;
+  sampleRate: number | null;
+  echoCancellation: boolean | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  voiceIsolation: boolean | null;
+}
+
+export interface BypassDiagnosticSnapshot {
+  active: boolean;
+  dspEnabled: boolean;
+  probeMode: 'worklet' | 'analyser_fallback';
+  inputDeviceId: string;
+  inputDeviceKind: 'audioinput' | 'audiooutput';
+  outputDeviceId: string;
+  outputDeviceKind: 'audioinput' | 'audiooutput';
+  appliedSinkId: string;
+  inputSampleRate: number | null;
+  dspSampleRate: number;
+  inputChannelCount: number | null;
+  outputChannelCount: number;
+  inputPeakDb: number;
+  inputRmsDb: number;
+  outputPeakDb: number;
+  outputRmsDb: number;
+  correlation: number | null;
+  lagSamples: number;
+  underrunCount: number;
+  overflowCount: number;
+  appliedConstraints: AppliedInputConstraints;
+}
+
 export interface PipelineDiagnostics {
   input: {
     active: boolean;
@@ -35,9 +69,11 @@ export interface PipelineDiagnostics {
     trackState: MediaStreamTrackState | 'none';
     trackMuted: boolean;
     trackEnabled: boolean;
+    isStereoMix: boolean;
     resolvedDeviceId: string | null;
     channelCount: number | null;
     sampleRate: number | null;
+    appliedConstraints: AppliedInputConstraints;
   };
   dsp: {
     contextState: AudioContextState | 'uninitialized';
@@ -155,7 +191,32 @@ class WebAudioDspEngine {
   private trimGain: GainNode | null = null;
   private inputAnalyser: AnalyserNode | null = null;
   private analyser: AnalyserNode | null = null;
-  private levelScratch: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(256 * 4));
+  private outputSinkGain: GainNode | null = null;
+  private levelScratch: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(2048 * 4));
+  private outTimeScratch: Float32Array<ArrayBuffer> = new Float32Array(new ArrayBuffer(2048 * 4));
+
+  private bypassProbeNode: AudioWorkletNode | null = null;
+  private bypassProbeZeroGain: GainNode | null = null;
+  private bypassProbeActive: boolean = false;
+  private bypassMetrics = {
+    inputPeak: 0,
+    inputRms: 0,
+    outputPeak: 0,
+    outputRms: 0,
+    correlation: null as number | null,
+    lagSamples: 0,
+    underrunCount: 0,
+    overflowCount: 0,
+  };
+  private appliedInputConstraints: AppliedInputConstraints = {
+    deviceId: null,
+    channelCount: null,
+    sampleRate: null,
+    echoCancellation: null,
+    noiseSuppression: null,
+    autoGainControl: null,
+    voiceIsolation: null,
+  };
 
   private currentSource: MonitorSourceType = 'off';
   private currentFileName: string | null = null;
@@ -351,13 +412,13 @@ class WebAudioDspEngine {
   }
 
   private switchOutputToDirectDestination(ctx: AudioContext): void {
-    if (!this.analyser) return;
+    if (!this.outputSinkGain) return;
     try {
-      this.analyser.disconnect();
+      this.outputSinkGain.disconnect();
     } catch {
       // ignore
     }
-    this.analyser.connect(ctx.destination);
+    this.outputSinkGain.connect(ctx.destination);
     if (this.sinkAudioEl) {
       this.sinkAudioEl.pause();
       this.sinkAudioEl.srcObject = null;
@@ -366,7 +427,7 @@ class WebAudioDspEngine {
   }
 
   private switchOutputToElementSink(ctx: AudioContext): void {
-    if (!this.analyser) return;
+    if (!this.outputSinkGain) return;
     if (!this.sinkStreamDest) {
       this.sinkStreamDest = ctx.createMediaStreamDestination();
     }
@@ -375,11 +436,11 @@ class WebAudioDspEngine {
       this.sinkAudioEl.autoplay = true;
     }
     try {
-      this.analyser.disconnect();
+      this.outputSinkGain.disconnect();
     } catch {
       // ignore
     }
-    this.analyser.connect(this.sinkStreamDest);
+    this.outputSinkGain.connect(this.sinkStreamDest);
     this.sinkAudioEl.srcObject = this.sinkStreamDest.stream;
     this.usingElementSink = true;
   }
@@ -629,11 +690,24 @@ class WebAudioDspEngine {
     this.trimGain.gain.value = 1;
 
     this.inputAnalyser = ctx.createAnalyser();
-    this.inputAnalyser.fftSize = 256;
+    this.inputAnalyser.fftSize = 2048;
 
     this.analyser = ctx.createAnalyser();
-    this.analyser.fftSize = 1024;
+    this.analyser.fftSize = 2048;
     this.analyser.smoothingTimeConstant = 0.78;
+
+    this.outputSinkGain = ctx.createGain();
+    this.outputSinkGain.gain.value = 1;
+    this.outputSinkGain.channelCount = 2;
+    this.outputSinkGain.channelCountMode = 'explicit';
+
+    try {
+      if (ctx.destination.maxChannelCount >= 2) {
+        ctx.destination.channelCount = 2;
+      }
+    } catch {
+      // ignore destination channel configuration restriction
+    }
 
     // Input level tap
     this.masterSplitGain.connect(this.inputAnalyser);
@@ -761,7 +835,166 @@ class WebAudioDspEngine {
     this.pannerNode.connect(this.trimGain);
     this.trimGain.connect(this.wetOutGain);
     this.wetOutGain.connect(this.analyser);
-    this.analyser.connect(ctx.destination);
+    this.analyser.connect(this.outputSinkGain!);
+    this.outputSinkGain!.connect(ctx.destination);
+
+    void this.attachBypassWorkletProbe(ctx);
+  }
+
+  private async attachBypassWorkletProbe(ctx: AudioContext): Promise<void> {
+    this.bypassProbeActive = false;
+    this.bypassProbeNode = null;
+    this.bypassProbeZeroGain = null;
+    if (
+      typeof AudioWorkletNode === 'undefined' ||
+      typeof Blob === 'undefined' ||
+      typeof URL === 'undefined' ||
+      !ctx.audioWorklet ||
+      !this.masterSplitGain ||
+      !this.analyser
+    ) {
+      return;
+    }
+    const workletSrc = `
+      class AcousticBypassProbe extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.winSize = 2048;
+          this.inBuf = new Float32Array(this.winSize);
+          this.outBuf = new Float32Array(this.winSize);
+          this.writeIdx = 0;
+          this.inPeak = 0;
+          this.outPeak = 0;
+          this.inSumSq = 0;
+          this.outSumSq = 0;
+          this.sampleCounter = 0;
+          this.lastFrame = -1;
+          this.wasActive = false;
+          this.underruns = 0;
+          this.overflows = 0;
+        }
+        process(inputs) {
+          const inCh = inputs[0] && inputs[0][0];
+          const outCh = inputs[1] && inputs[1][0];
+          const len = inCh ? inCh.length : (outCh ? outCh.length : 128);
+          if (this.lastFrame >= 0 && currentFrame !== this.lastFrame + len) {
+            this.underruns++;
+          }
+          this.lastFrame = currentFrame;
+          let qInPeak = 0;
+          let qOutPeak = 0;
+          for (let i = 0; i < len; i++) {
+            const x = inCh ? inCh[i] : 0;
+            const y = outCh ? outCh[i] : 0;
+            const ax = x < 0 ? -x : x;
+            const ay = y < 0 ? -y : y;
+            if (ax > qInPeak) qInPeak = ax;
+            if (ay > qOutPeak) qOutPeak = ay;
+            if (ax >= 0.999 || ay >= 0.999) this.overflows++;
+            this.inSumSq += x * x;
+            this.outSumSq += y * y;
+            this.inBuf[this.writeIdx] = x;
+            this.outBuf[this.writeIdx] = y;
+            this.writeIdx++;
+            if (this.writeIdx >= this.winSize) this.writeIdx = 0;
+          }
+          if (qInPeak > this.inPeak) this.inPeak = qInPeak;
+          if (qOutPeak > this.outPeak) this.outPeak = qOutPeak;
+          if (this.wasActive && qInPeak === 0 && qOutPeak === 0) {
+            this.underruns++;
+          }
+          if (qInPeak > 0.0005) this.wasActive = true;
+          this.sampleCounter += len;
+          if (this.sampleCounter >= this.winSize) {
+            const n = this.sampleCounter;
+            const inRms = Math.sqrt(this.inSumSq / n);
+            const outRms = Math.sqrt(this.outSumSq / n);
+            let corr = null;
+            let lag = 0;
+            if (inRms > 0.0001 && outRms > 0.0001) {
+              let bestCorr = -2;
+              for (let l = 0; l <= 8; l++) {
+                let sXY = 0, sXX = 0, sYY = 0;
+                for (let k = l; k < this.winSize; k++) {
+                  const xv = this.inBuf[k - l];
+                  const yv = this.outBuf[k];
+                  sXY += xv * yv;
+                  sXX += xv * xv;
+                  sYY += yv * yv;
+                }
+                const denom = Math.sqrt(sXX * sYY);
+                const r = denom > 1e-12 ? sXY / denom : 0;
+                if (r > bestCorr) { bestCorr = r; lag = l; }
+              }
+              corr = Math.max(-1, Math.min(1, bestCorr));
+            }
+            this.port.postMessage({
+              inPeak: this.inPeak,
+              inRms,
+              outPeak: this.outPeak,
+              outRms,
+              correlation: corr,
+              lagSamples: lag,
+              underrunCount: this.underruns,
+              overflowCount: this.overflows,
+            });
+            this.inPeak = 0;
+            this.outPeak = 0;
+            this.inSumSq = 0;
+            this.outSumSq = 0;
+            this.sampleCounter = 0;
+          }
+          return true;
+        }
+      }
+      registerProcessor('acoustic-bypass-probe', AcousticBypassProbe);
+    `;
+    let blobUrl: string | null = null;
+    try {
+      blobUrl = URL.createObjectURL(new Blob([workletSrc], { type: 'application/javascript' }));
+      await ctx.audioWorklet.addModule(blobUrl);
+      if (this.ctx !== ctx || !this.masterSplitGain || !this.analyser) return;
+      const probe = new AudioWorkletNode(ctx, 'acoustic-bypass-probe', {
+        numberOfInputs: 2,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      const zero = ctx.createGain();
+      zero.gain.value = 0;
+      this.masterSplitGain.connect(probe, 0, 0);
+      this.analyser.connect(probe, 0, 1);
+      probe.connect(zero);
+      zero.connect(ctx.destination);
+      probe.port.onmessage = (ev) => {
+        const d = ev.data as {
+          inPeak: number;
+          inRms: number;
+          outPeak: number;
+          outRms: number;
+          correlation: number | null;
+          lagSamples: number;
+          underrunCount: number;
+          overflowCount: number;
+        };
+        this.bypassMetrics = {
+          inputPeak: d.inPeak,
+          inputRms: d.inRms,
+          outputPeak: d.outPeak,
+          outputRms: d.outRms,
+          correlation: d.correlation,
+          lagSamples: d.lagSamples,
+          underrunCount: d.underrunCount,
+          overflowCount: d.overflowCount,
+        };
+      };
+      this.bypassProbeNode = probe;
+      this.bypassProbeZeroGain = zero;
+      this.bypassProbeActive = true;
+    } catch {
+      this.bypassProbeActive = false;
+    } finally {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    }
   }
 
   public updateDspState(params: DspParamsSnapshot): void {
@@ -1353,9 +1586,15 @@ class WebAudioDspEngine {
     deviceLabel?: string,
     deviceKind: 'audioinput' | 'audiooutput' = 'audioinput'
   ): Promise<{ ok: boolean; label?: string; error?: string }> {
+    if (deviceKind !== 'audioinput') {
+      const err = `再生デバイス (${deviceLabel || deviceId}) は audiooutput のため getUserMedia() で直接入力取得できません。Windows録音デバイス (audioinput: CABLE Output 等) を選択してください。`;
+      this.pushLog('INPUT', 'error', err);
+      return { ok: false, error: err };
+    }
+
     this.lastInputConfig = { deviceId, deviceLabel, deviceKind };
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices) {
-      const err = 'このブラウザはオーディオ入力キャプチャに対応していません';
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const err = 'このブラウザはオーディオ入力キャプチャ (getUserMedia) に対応していません';
       this.pushLog('INPUT', 'error', err);
       return { ok: false, error: err };
     }
@@ -1373,104 +1612,31 @@ class WebAudioDspEngine {
       return { ok: false, error: err };
     }
 
-    let resolvedInputId = deviceId;
-    let displayPrefix = '';
+    const resolvedInputId = deviceId;
+    const isStereoMix = /stereo\s*mix|ステレオ\s*ミキサー/i.test(deviceLabel ?? '');
 
-    if (deviceKind === 'audiooutput' && navigator.mediaDevices.enumerateDevices) {
-      try {
-        const allDevices = await navigator.mediaDevices.enumerateDevices();
-        const srcEntry =
-          allDevices.find((d) => d.kind === 'audiooutput' && d.deviceId === deviceId) ?? {
-            deviceId,
-            groupId: '',
-            label: deviceLabel ?? '',
-          };
-        const paired = this.findPairedCableEndpoint(
-          {
-            deviceId: srcEntry.deviceId,
-            groupId: srcEntry.groupId,
-            label: srcEntry.label || deviceLabel,
-          },
-          allDevices,
-          'audioinput'
-        );
-
-        if (paired) {
-          resolvedInputId = paired.deviceId;
-          displayPrefix = `${deviceLabel || srcEntry.label} (← ${paired.label})`;
-          this.pushLog(
-            'INPUT',
-            'info',
-            `再生側選択 "${deviceLabel || srcEntry.label}" をWindowsペア録音 "${paired.label}" へ解決`
-          );
-        } else if (typeof navigator.mediaDevices.getDisplayMedia === 'function') {
-          this.pushLog(
-            'INPUT',
-            'info',
-            `ペア仮想ケーブルなし — getDisplayMedia ループバックキャプチャを開始 (${deviceLabel || 'System'})`
-          );
-          const displayStream = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            },
-          });
-          for (const vt of displayStream.getVideoTracks()) {
-            vt.stop();
-            displayStream.removeTrack(vt);
-          }
-          if (displayStream.getAudioTracks().length === 0) {
-            const err =
-              '選択した再生デバイスに音声トラックがありませんでした（共有時に「システムオーディオを共有」を有効にしてください）';
-            this.pushLog('INPUT', 'error', err);
-            return { ok: false, error: err };
-          }
-          const src = ctx.createMediaStreamSource(displayStream);
-          src.connect(this.masterSplitGain);
-          this.mediaStream = displayStream;
-          this.sourceNode = src;
-          const activeLabel = `${deviceLabel || 'システムループバック'} (ループバック)`;
-          this.currentFileName = activeLabel;
-          this.currentSource = 'virtual_cable';
-          if (this.lastDspParams) this.applyParamsToNodes(ctx, this.lastDspParams);
-          this.pushLog('INPUT', 'info', `ループバック接続完了: ${activeLabel}`);
-          return { ok: true, label: activeLabel };
-        } else {
-          const err =
-            '選択された再生デバイスに対応するWindows仮想ケーブル入力 (CABLE Output 等) が見つかりませんでした';
-          this.pushLog('INPUT', 'error', err);
-          return { ok: false, error: err };
-        }
-      } catch (err) {
-        const msg =
-          err instanceof Error
-            ? err.message
-            : '再生デバイスからのループバック取得に失敗しました';
-        this.pushLog('INPUT', 'error', msg);
-        return { ok: false, error: msg };
-      }
+    if (isStereoMix) {
+      const outLbl = this.effectiveSinkId || this.outputDeviceId || 'default';
+      this.pushLog(
+        'INPUT',
+        'warn',
+        `Stereo Mix 検出 (${deviceLabel}): Windows「既定の再生デバイス」のみ取得します (Realtek Digital Output等は対象外の場合あり / 現在の出力sink=${outLbl})`
+      );
     }
 
-    if (!navigator.mediaDevices.getUserMedia) {
-      const err = 'このブラウザはオーディオ入力キャプチャ (getUserMedia) に対応していません';
-      this.pushLog('INPUT', 'error', err);
-      return { ok: false, error: err };
-    }
-
-    const buildConstraints = (mode: 'raw_stereo' | 'raw_basic' | 'ideal'): MediaTrackConstraints => {
+    // Never drop exact deviceId to ideal (which silently falls back to system default mic!)
+    const buildConstraints = (strictStereo: boolean): MediaTrackConstraints => {
       const c: MediaTrackConstraints & { voiceIsolation?: boolean } = {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
-        channelCount: { ideal: 2 },
+        channelCount: strictStereo ? { exact: 2 } : { ideal: 2 },
       };
-      if (mode === 'raw_stereo') {
+      if (strictStereo) {
         c.voiceIsolation = false;
       }
       if (resolvedInputId && resolvedInputId !== 'default') {
-        c.deviceId = mode === 'ideal' ? { ideal: resolvedInputId } : { exact: resolvedInputId };
+        c.deviceId = { exact: resolvedInputId };
       }
       return c;
     };
@@ -1478,33 +1644,80 @@ class WebAudioDspEngine {
     try {
       let stream: MediaStream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints('raw_stereo') });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints(true) });
       } catch (err) {
         if (err instanceof DOMException && err.name === 'OverconstrainedError') {
           this.pushLog(
             'INPUT',
             'warn',
-            `制約再試行 (${resolvedInputId}): ${(err as OverconstrainedError).constraint || 'OverconstrainedError'}`
+            `制約緩和再試行 (deviceId exact維持 / ${resolvedInputId}): ${(err as OverconstrainedError).constraint || 'OverconstrainedError'}`
           );
-          try {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints('raw_basic') });
-          } catch (err2) {
-            if (err2 instanceof DOMException && err2.name === 'OverconstrainedError') {
-              stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints('ideal') });
-            } else {
-              throw err2;
-            }
-          }
+          stream = await navigator.mediaDevices.getUserMedia({ audio: buildConstraints(false) });
         } else {
           throw err;
         }
       }
 
       const track = stream.getAudioTracks()[0];
-      const settings = track?.getSettings?.();
-      const activeLabel = displayPrefix || track?.label || deviceLabel || '入力デバイス';
+      if (!track) {
+        const err = '取得したMediaStreamに音声トラックが存在しません';
+        this.pushLog('INPUT', 'error', err);
+        return { ok: false, error: err };
+      }
 
-      // Align AudioContext sampleRate to captured input stream to eliminate SRC/clock drift on VB-Cable
+      const settings = track.getSettings?.() as (MediaTrackSettings & { voiceIsolation?: boolean }) | undefined;
+      if (
+        resolvedInputId &&
+        resolvedInputId !== 'default' &&
+        settings?.deviceId &&
+        settings.deviceId !== resolvedInputId
+      ) {
+        for (const t of stream.getTracks()) t.stop();
+        const err = `要求した入力デバイス (${resolvedInputId}) と実際に取得されたデバイス (${settings.deviceId}) が一致しません`;
+        this.pushLog('INPUT', 'error', err);
+        return { ok: false, error: err };
+      }
+
+      this.appliedInputConstraints = {
+        deviceId: settings?.deviceId ?? resolvedInputId ?? null,
+        channelCount: settings?.channelCount ?? null,
+        sampleRate: settings?.sampleRate ?? null,
+        echoCancellation:
+          typeof settings?.echoCancellation === 'boolean' ? settings.echoCancellation : null,
+        noiseSuppression:
+          typeof settings?.noiseSuppression === 'boolean' ? settings.noiseSuppression : null,
+        autoGainControl:
+          typeof settings?.autoGainControl === 'boolean' ? settings.autoGainControl : null,
+        voiceIsolation:
+          typeof settings?.voiceIsolation === 'boolean' ? settings.voiceIsolation : null,
+      };
+
+      const processingActive: string[] = [];
+      if (this.appliedInputConstraints.echoCancellation === true) processingActive.push('AEC=ON');
+      if (this.appliedInputConstraints.noiseSuppression === true) processingActive.push('NS=ON');
+      if (this.appliedInputConstraints.autoGainControl === true) processingActive.push('AGC=ON');
+      if (this.appliedInputConstraints.voiceIsolation === true) processingActive.push('VI=ON');
+      if (processingActive.length > 0) {
+        this.pushLog(
+          'INPUT',
+          'warn',
+          `ブラウザ/OSの音声処理が残存しています (${processingActive.join(', ')}) — 周波数特性に影響する可能性があります`
+        );
+      }
+      if (
+        this.appliedInputConstraints.channelCount !== null &&
+        this.appliedInputConstraints.channelCount < 2
+      ) {
+        this.pushLog(
+          'INPUT',
+          'warn',
+          `入力がモノラル (${this.appliedInputConstraints.channelCount}ch) で取得されました — Windowsサウンド録音設定の2ch構成を確認してください`
+        );
+      }
+
+      const activeLabel = track.label || deviceLabel || '入力デバイス';
+
+      // Align AudioContext sampleRate to captured input stream (await close() first to prevent WASAPI contention)
       const trackSr = settings?.sampleRate;
       let activeCtx = ctx;
       if (trackSr && trackSr > 0 && activeCtx.sampleRate !== trackSr) {
@@ -1520,8 +1733,12 @@ class WebAudioDspEngine {
         }
         this.sinkStreamDest = null;
         this.usingElementSink = false;
-        void activeCtx.close().catch(() => {});
         this.ctx = null;
+        try {
+          await activeCtx.close();
+        } catch {
+          // ignore close errors
+        }
         activeCtx = this.ensureContext(trackSr);
         await this.resumeContextWithTimeout(activeCtx, 450);
         if (this.effectiveSinkId || this.outputDeviceId) {
@@ -1542,6 +1759,7 @@ class WebAudioDspEngine {
         return { ok: false, error: err };
       }
 
+      this.resetBypassDiagnostics();
       const src = activeCtx.createMediaStreamSource(stream);
       src.connect(this.masterSplitGain);
       this.mediaStream = stream;
@@ -1555,7 +1773,7 @@ class WebAudioDspEngine {
       this.pushLog(
         'INPUT',
         'info',
-        `入力接続完了: ${activeLabel} [state=${track?.readyState ?? 'none'}, ch=${settings?.channelCount ?? '?'}, inSR=${settings?.sampleRate ?? '?'}Hz, dspSR=${activeCtx.sampleRate}Hz]`
+        `入力接続完了 [kind=audioinput]: ${activeLabel} (id=${this.appliedInputConstraints.deviceId}, state=${track.readyState}, ch=${this.appliedInputConstraints.channelCount ?? '?'}, inSR=${trackSr ?? '?'}Hz, dspSR=${activeCtx.sampleRate}Hz, AEC=${String(this.appliedInputConstraints.echoCancellation)}, NS=${String(this.appliedInputConstraints.noiseSuppression)}, AGC=${String(this.appliedInputConstraints.autoGainControl)}, VI=${String(this.appliedInputConstraints.voiceIsolation)})`
       );
       return { ok: true, label: activeLabel };
     } catch (err) {
@@ -1563,7 +1781,7 @@ class WebAudioDspEngine {
         err instanceof Error
           ? `${err.name}: ${err.message}`
           : '入力デバイスへのアクセスが拒否されました';
-      this.pushLog('INPUT', 'error', `入力キャプチャ失敗: ${msg}`);
+      this.pushLog('INPUT', 'error', `入力キャプチャ失敗 (id=${resolvedInputId}): ${msg}`);
       return {
         ok: false,
         error: msg,
@@ -1576,72 +1794,60 @@ class WebAudioDspEngine {
     deviceKind: 'audioinput' | 'audiooutput' = 'audiooutput',
     deviceLabel?: string
   ): Promise<{ ok: boolean; resolvedLabel?: string; effectiveDeviceId?: string; error?: string }> {
+    if (deviceKind !== 'audiooutput') {
+      const err = `録音デバイス (${deviceLabel || deviceId}) は audioinput のため出力先 (setSinkId) に指定できません。再生デバイス (audiooutput: CABLE Input 等) を選択してください。`;
+      this.lastOutputError = err;
+      this.pushLog('OUTPUT', 'error', err);
+      return { ok: false, error: err };
+    }
+
     const ctx = this.ensureContext();
     // Non-blocking resume so auto-sync during mount never hangs waiting for a user gesture
     if (ctx.state === 'suspended') {
       void ctx.resume().catch(() => {});
     }
 
-    let targetSinkId = deviceId;
     let resolvedLabel = deviceLabel;
-
     if (
-      deviceKind === 'audioinput' &&
+      deviceId &&
+      deviceId !== 'default' &&
       typeof navigator !== 'undefined' &&
       navigator.mediaDevices?.enumerateDevices
     ) {
       try {
         const allDevices = await navigator.mediaDevices.enumerateDevices();
-        const srcEntry =
-          allDevices.find((d) => d.kind === 'audioinput' && d.deviceId === deviceId) ?? {
-            deviceId,
-            groupId: '',
-            label: deviceLabel ?? '',
-          };
-        const paired = this.findPairedCableEndpoint(
-          {
-            deviceId: srcEntry.deviceId,
-            groupId: srcEntry.groupId,
-            label: srcEntry.label || deviceLabel,
-          },
-          allDevices,
-          'audiooutput'
-        );
-        if (!paired) {
-          const err =
-            '選択された録音デバイスに対応するWindows再生出力 (CABLE Input 等) が見つかりませんでした';
+        const match = allDevices.find((d) => d.kind === 'audiooutput' && d.deviceId === deviceId);
+        if (!match) {
+          const err = `出力デバイス (${deviceLabel || deviceId}) が Windows audiooutput 一覧に見つかりません`;
           this.lastOutputError = err;
           this.pushLog('OUTPUT', 'error', err);
           return { ok: false, error: err };
         }
-        targetSinkId = paired.deviceId;
-        resolvedLabel = `${deviceLabel || srcEntry.label} (→ ${paired.label})`;
-        this.pushLog(
-          'OUTPUT',
-          'info',
-          `録音側選択 "${deviceLabel || srcEntry.label}" をWindowsペア出力 "${paired.label}" へ解決`
-        );
-      } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Windows出力デバイスの解決に失敗しました';
-        this.lastOutputError = msg;
-        this.pushLog('OUTPUT', 'error', msg);
-        return { ok: false, error: msg };
+        if (match.label) resolvedLabel = match.label;
+      } catch {
+        // ignore enumerate failure and let applySinkId validate
       }
     }
 
     this.outputDeviceId = deviceId;
-    this.outputDeviceKind = deviceKind;
-    this.effectiveSinkId = targetSinkId;
+    this.outputDeviceKind = 'audiooutput';
+    this.effectiveSinkId = deviceId;
 
-    const res = await this.applySinkId(ctx, targetSinkId);
+    const res = await this.applySinkId(ctx, deviceId);
+    if (res.ok) {
+      this.pushLog(
+        'OUTPUT',
+        'info',
+        `出力デバイス設定完了 [kind=audiooutput]: ${resolvedLabel || deviceId || 'default'} (id=${deviceId || 'default'})`
+      );
+    }
     if (this.lastDspParams) {
       this.applyParamsToNodes(ctx, this.lastDspParams);
     }
     return {
       ok: res.ok,
       resolvedLabel,
-      effectiveDeviceId: targetSinkId,
+      effectiveDeviceId: deviceId,
       error: res.error,
     };
   }
@@ -1719,9 +1925,11 @@ class WebAudioDspEngine {
         trackState: track ? track.readyState : 'none',
         trackMuted: track ? track.muted : false,
         trackEnabled: track ? track.enabled : false,
+        isStereoMix: /stereo\s*mix|ステレオ\s*ミキサー/i.test(this.currentFileName ?? ''),
         resolvedDeviceId: settings?.deviceId ?? this.lastInputConfig?.deviceId ?? null,
         channelCount: settings?.channelCount ?? null,
         sampleRate: settings?.sampleRate ?? null,
+        appliedConstraints: { ...this.appliedInputConstraints },
       },
       dsp: {
         contextState: this.ctx ? this.ctx.state : 'uninitialized',
@@ -1733,6 +1941,7 @@ class WebAudioDspEngine {
             this.wetPreGain &&
             this.wetOutGain &&
             this.analyser &&
+            this.outputSinkGain &&
             this.eqNodesL.length === 32 &&
             this.eqNodesR.length === 32
         ),
@@ -1759,6 +1968,122 @@ class WebAudioDspEngine {
     };
   }
 
+  public resetBypassDiagnostics(): void {
+    this.bypassMetrics = {
+      inputPeak: 0,
+      inputRms: 0,
+      outputPeak: 0,
+      outputRms: 0,
+      correlation: null,
+      lagSamples: 0,
+      underrunCount: 0,
+      overflowCount: 0,
+    };
+  }
+
+  public getBypassDiagnostics(): BypassDiagnosticSnapshot {
+    const diag = this.getPipelineDiagnostics();
+    const toDb = (lin: number) => (lin <= 0.0001 ? -60 : clamp(20 * Math.log10(lin), -60, 0));
+
+    let {
+      inputPeak,
+      inputRms,
+      outputPeak,
+      outputRms,
+      correlation,
+      lagSamples,
+      underrunCount,
+      overflowCount,
+    } = this.bypassMetrics;
+
+    if (!this.bypassProbeActive && this.currentSource !== 'off' && this.inputAnalyser && this.analyser) {
+      this.inputAnalyser.getFloatTimeDomainData(this.levelScratch);
+      this.analyser.getFloatTimeDomainData(this.outTimeScratch);
+      const n = Math.min(this.levelScratch.length, this.outTimeScratch.length);
+      let inSq = 0;
+      let outSq = 0;
+      inputPeak = 0;
+      outputPeak = 0;
+      for (let i = 0; i < n; i++) {
+        const x = this.levelScratch[i];
+        const y = this.outTimeScratch[i];
+        const ax = Math.abs(x);
+        const ay = Math.abs(y);
+        if (ax > inputPeak) inputPeak = ax;
+        if (ay > outputPeak) outputPeak = ay;
+        if (ax >= 0.999 || ay >= 0.999) overflowCount++;
+        inSq += x * x;
+        outSq += y * y;
+      }
+      inputRms = Math.sqrt(inSq / n);
+      outputRms = Math.sqrt(outSq / n);
+      if (inputRms > 0.0001 && outputRms > 0.0001) {
+        let bestR = -2;
+        let bestL = 0;
+        for (let l = 0; l <= 8; l++) {
+          let sXY = 0;
+          let sXX = 0;
+          let sYY = 0;
+          for (let k = l; k < n; k++) {
+            const xv = this.levelScratch[k - l];
+            const yv = this.outTimeScratch[k];
+            sXY += xv * yv;
+            sXX += xv * xv;
+            sYY += yv * yv;
+          }
+          const den = Math.sqrt(sXX * sYY);
+          const r = den > 1e-12 ? sXY / den : 0;
+          if (r > bestR) {
+            bestR = r;
+            bestL = l;
+          }
+        }
+        correlation = clamp(bestR, -1, 1);
+        lagSamples = bestL;
+      } else {
+        correlation = null;
+        lagSamples = 0;
+      }
+    }
+
+    return {
+      active: this.currentSource !== 'off',
+      dspEnabled: diag.dsp.dspEnabled,
+      probeMode: this.bypassProbeActive ? 'worklet' : 'analyser_fallback',
+      inputDeviceId: diag.input.resolvedDeviceId ?? this.lastInputConfig?.deviceId ?? 'none',
+      inputDeviceKind: 'audioinput',
+      outputDeviceId: diag.output.configuredDeviceId || 'default',
+      outputDeviceKind: diag.output.configuredKind,
+      appliedSinkId: diag.output.appliedSinkId || 'default',
+      inputSampleRate: diag.input.sampleRate,
+      dspSampleRate: diag.dsp.sampleRate,
+      inputChannelCount: diag.input.channelCount,
+      outputChannelCount: this.ctx?.destination.channelCount ?? 2,
+      inputPeakDb: toDb(inputPeak),
+      inputRmsDb: toDb(inputRms),
+      outputPeakDb: toDb(outputPeak),
+      outputRmsDb: toDb(outputRms),
+      correlation,
+      lagSamples,
+      underrunCount,
+      overflowCount,
+      appliedConstraints: diag.input.appliedConstraints,
+    };
+  }
+
+  public logBypassReport(): BypassDiagnosticSnapshot {
+    const snap = this.getBypassDiagnostics();
+    const corrStr = snap.correlation === null ? 'N/A(無音)' : snap.correlation.toFixed(4);
+    this.pushLog(
+      'VERIFY',
+      snap.underrunCount > 0 || (snap.correlation !== null && !snap.dspEnabled && snap.correlation < 0.98)
+        ? 'warn'
+        : 'info',
+      `バイパス診断: in=[${snap.inputDeviceKind}:${snap.inputDeviceId}, ${snap.inputSampleRate ?? '?'}Hz/${snap.inputChannelCount ?? '?'}ch, Peak=${snap.inputPeakDb.toFixed(1)}dB, RMS=${snap.inputRmsDb.toFixed(1)}dB] -> out=[${snap.outputDeviceKind}:${snap.appliedSinkId}, ${snap.dspSampleRate}Hz/${snap.outputChannelCount}ch, Peak=${snap.outputPeakDb.toFixed(1)}dB, RMS=${snap.outputRmsDb.toFixed(1)}dB] | 相関r=${corrStr} (lag=${snap.lagSamples}smp) | underrun=${snap.underrunCount}, clip=${snap.overflowCount}`
+    );
+    return snap;
+  }
+
   public async verifySignalPath(
     selectedOutputKey: string
   ): Promise<{ ok: boolean; summary: string }> {
@@ -1770,6 +2095,7 @@ class WebAudioDspEngine {
     }
 
     const diag = this.getPipelineDiagnostics();
+    const bypass = this.logBypassReport();
     const issues: string[] = [];
 
     if (!diag.dsp.graphConnected) {
@@ -1780,6 +2106,24 @@ class WebAudioDspEngine {
     }
     if (diag.input.sourceType === 'virtual_cable' && diag.input.trackState !== 'live') {
       issues.push(`仮想ケーブル入力トラックが停止中です (state=${diag.input.trackState})`);
+    }
+    if (diag.input.isStereoMix && diag.input.active && (diag.input.trackMuted || bypass.inputRmsDb <= -58)) {
+      issues.push('Stereo Mixが無音またはミュート状態です（対象再生デバイスの音声が流れていません）');
+    }
+    if (
+      diag.input.appliedConstraints.echoCancellation === true ||
+      diag.input.appliedConstraints.noiseSuppression === true ||
+      diag.input.appliedConstraints.autoGainControl === true ||
+      diag.input.appliedConstraints.voiceIsolation === true
+    ) {
+      issues.push('入力音声処理 (AEC/NS/AGC/VI) が有効になっており特性が変化します');
+    }
+    if (
+      diag.input.sampleRate &&
+      diag.dsp.sampleRate &&
+      diag.input.sampleRate !== diag.dsp.sampleRate
+    ) {
+      issues.push(`サンプルレート不一致 (入力=${diag.input.sampleRate}Hz, DSP=${diag.dsp.sampleRate}Hz)`);
     }
     if (selectedOutputKey && diag.output.sinkSupported) {
       const selectedRawId = selectedOutputKey.replace(/^(audioinput|audiooutput):/, '');
@@ -1796,16 +2140,11 @@ class WebAudioDspEngine {
         issues.push(`出力エラー: ${diag.output.lastError}`);
       }
     }
-
-    // Verify wet/dry gain and biquad parameters reflect lastDspParams
-    if (this.lastDspParams && this.wetOutGain && this.dryBypassGain) {
-      const targetWet = this.lastDspParams.dspEnabled ? 1 : 0;
-      const eqFirstGain = this.lastDspParams.bandsL[0]?.gainDb ?? 0;
-      this.pushLog(
-        'VERIFY',
-        issues.length === 0 ? 'info' : 'warn',
-        `検証: ctx=${diag.dsp.contextState}, input=${diag.input.sourceType}(${diag.input.trackState}), dsp=${this.lastDspParams.dspEnabled ? 'ON' : 'BYPASS'}(wetTarget=${targetWet}, eqB1=${eqFirstGain.toFixed(1)}dB, fx=${diag.dsp.enabledFxCount}), out=${diag.output.sinkRouteMode}:${diag.output.appliedSinkId || 'default'}`
-      );
+    if (!diag.dsp.dspEnabled && bypass.correlation !== null && bypass.correlation < 0.98) {
+      issues.push(`バイパス入出力相関低下 (r=${bypass.correlation.toFixed(3)}, lag=${bypass.lagSamples}smp)`);
+    }
+    if (bypass.underrunCount > 0) {
+      issues.push(`バッファ欠落・アンダーラン検出 (${bypass.underrunCount}回)`);
     }
 
     if (issues.length > 0) {
@@ -1814,7 +2153,8 @@ class WebAudioDspEngine {
       return { ok: false, summary };
     }
 
-    const summary = `経路正常 (${diag.dsp.sampleRate}Hz · ${diag.dsp.dspEnabled ? 'DSP稼働中' : 'BYPASS'} · EQ ${diag.dsp.activeEqBandCount}バンド / FX ${diag.dsp.enabledFxCount}個 · 出力=${diag.output.sinkRouteMode})`;
+    const corrText = bypass.correlation === null ? '無音待機' : `r=${bypass.correlation.toFixed(3)}`;
+    const summary = `経路正常 (${diag.dsp.sampleRate}Hz · ${diag.dsp.dspEnabled ? 'DSP稼働中' : 'BYPASS'} · ${corrText} · underrun=${bypass.underrunCount})`;
     return { ok: true, summary };
   }
 
@@ -1832,6 +2172,13 @@ class WebAudioDspEngine {
   public getIoLevelsDb(): { inputDb: number; outputDb: number } {
     if (this.currentSource === 'off' || !this.inputAnalyser || !this.analyser) {
       return { inputDb: -60, outputDb: -60 };
+    }
+    if (this.bypassProbeActive) {
+      const toDb = (lin: number) => (lin <= 0.0001 ? -60 : clamp(20 * Math.log10(lin), -60, 0));
+      return {
+        inputDb: toDb(this.bypassMetrics.inputRms),
+        outputDb: toDb(this.bypassMetrics.outputRms),
+      };
     }
     const calcDb = (node: AnalyserNode): number => {
       node.getFloatTimeDomainData(this.levelScratch);

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, AlertTriangle, Cable, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import {
   dspEngine,
+  type BypassDiagnosticSnapshot,
   type DspDiagnosticLogEntry,
   type MonitorSourceType,
   type PipelineDiagnostics,
@@ -9,9 +10,9 @@ import {
 
 /**
  * 開発者モード専用パネル（リリース時に削除予定）
- * Windows/OSに登録されている全オーディオ入出力デバイスを自動取得し、
- * CABLE Input / CABLE Output 等を含む全エンドポイントを自由選択して
- * 入力 → DSP (EQ・FX) → 出力 の信号経路を独立検証・ログ監視します。
+ * Windows/OSに登録されているオーディオ入出力デバイスを厳密に audioinput / audiooutput に分離取得し、
+ * CABLE Output (入力) / CABLE Input (出力) 等を選択して
+ * 入力 → DSP (EQ・FX) → 出力 の信号経路・バイパスPCM一致性を独立検証します。
  */
 
 export type AudioEndpointKind = 'audioinput' | 'audiooutput';
@@ -56,6 +57,10 @@ function makeSelectionKey(kind: AudioEndpointKind, deviceId: string): string {
   return `${kind}:${deviceId}`;
 }
 
+function isStereoMixLabel(label: string): boolean {
+  return /stereo\s*mix|ステレオ\s*ミキサー/i.test(label);
+}
+
 function isVirtualCableLabel(label: string): boolean {
   return /cable|vb-audio|voicemeeter|virtual|loopback|vaio|hi-fi|vac|ケーブル|ステレオ\s*ミキサー|stereo\s*mix/i.test(
     label
@@ -89,6 +94,9 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
   const [diagnostics, setDiagnostics] = useState<PipelineDiagnostics>(() =>
     dspEngine.getPipelineDiagnostics()
   );
+  const [bypassDiag, setBypassDiag] = useState<BypassDiagnosticSnapshot>(() =>
+    dspEngine.getBypassDiagnostics()
+  );
   const [logs, setLogs] = useState<DspDiagnosticLogEntry[]>(() => dspEngine.getLogs());
 
   // Stable refs so enumeration/effects never re-trigger parent render loops
@@ -115,8 +123,6 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     []
   );
 
-  const allEndpoints = useMemo(() => [...inputs, ...outputs], [inputs, outputs]);
-
   const syncOutputEndpointToDsp = useCallback(async (endpoint: RegisteredAudioDevice) => {
     const realDeviceId = endpoint.deviceId.startsWith('unpermitted_') ? '' : endpoint.deviceId;
     const res = await onChangeOutputDeviceRef.current(realDeviceId, endpoint.label, endpoint.kind);
@@ -126,6 +132,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       setStatusMsg({ text: res.error, isError: true });
     }
     setDiagnostics(dspEngine.getPipelineDiagnostics());
+    setBypassDiag(dspEngine.getBypassDiagnostics());
     return res;
   }, []);
 
@@ -169,27 +176,23 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       setInputs(mappedIn);
       setOutputs(mappedOut);
 
-      const combined = [...mappedIn, ...mappedOut];
-
-      let resolvedInDevice = combined.find((d) => d.selectionKey === selectedInputKeyRef.current);
-      if (combined.length > 0 && !resolvedInDevice) {
+      // Strictly resolve Input ONLY from audioinput devices (never allow audiooutput in input slot)
+      let resolvedInDevice = mappedIn.find((d) => d.selectionKey === selectedInputKeyRef.current);
+      if (mappedIn.length > 0 && !resolvedInDevice) {
         resolvedInDevice =
-          mappedOut.find((d) => /cable\s*input/i.test(d.label)) ??
           mappedIn.find((d) => /cable\s*output/i.test(d.label)) ??
-          mappedOut.find((d) => isVirtualCableLabel(d.label)) ??
+          mappedIn.find((d) => isVirtualCableLabel(d.label) && !isStereoMixLabel(d.label)) ??
           mappedIn.find((d) => isVirtualCableLabel(d.label)) ??
-          mappedIn[0] ??
-          combined[0];
+          mappedIn[0];
         onChangeInputKeyRef.current(resolvedInDevice.selectionKey);
       }
 
-      let resolvedOutDevice = combined.find((d) => d.selectionKey === selectedOutputKeyRef.current);
-      if (combined.length > 0 && !resolvedOutDevice) {
+      // Strictly resolve Output ONLY from audiooutput devices (never allow audioinput in output slot)
+      let resolvedOutDevice = mappedOut.find((d) => d.selectionKey === selectedOutputKeyRef.current);
+      if (mappedOut.length > 0 && !resolvedOutDevice) {
         const isNotSameCableAsInput = (cand: RegisteredAudioDevice) =>
           !resolvedInDevice || !dspEngine.areEndpointsSameCable(resolvedInDevice, cand);
 
-        // Never auto-pair Output to the exact same virtual cable as Input (avoids silent feedback loop).
-        // Prefer physical playback outputs (default or non-cable speakers/headphones) first, then another cable.
         resolvedOutDevice =
           mappedOut.find(
             (d) =>
@@ -199,9 +202,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
           ) ??
           mappedOut.find((d) => !isVirtualCableLabel(d.label) && isNotSameCableAsInput(d)) ??
           mappedOut.find((d) => isNotSameCableAsInput(d)) ??
-          mappedIn.find((d) => isNotSameCableAsInput(d)) ??
-          mappedOut[0] ??
-          combined[0];
+          mappedOut[0];
 
         if (resolvedOutDevice) {
           onSyncOutputKeyRef.current(resolvedOutDevice.selectionKey);
@@ -244,7 +245,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       const res = await enumerateAudioDevices();
       onDevicesRefreshedRef.current?.();
       setStatusMsg({
-        text: `Windowsデバイスを取得しました（録音 ${res.inputs.length}件 / 再生 ${res.outputs.length}件）`,
+        text: `Windowsデバイスを取得しました（録音[audioinput] ${res.inputs.length}件 / 再生[audiooutput] ${res.outputs.length}件）`,
       });
     } catch (err) {
       await enumerateAudioDevices();
@@ -267,6 +268,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     const unsub = dspEngine.subscribeLogs(() => {
       setLogs(dspEngine.getLogs());
       setDiagnostics(dspEngine.getPipelineDiagnostics());
+      setBypassDiag(dspEngine.getBypassDiagnostics());
     });
     return unsub;
   }, []);
@@ -298,6 +300,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
         }
       }
       setDiagnostics(dspEngine.getPipelineDiagnostics());
+      setBypassDiag(dspEngine.getBypassDiagnostics());
     };
 
     void init();
@@ -307,6 +310,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       void enumerateAudioDevices().then(() => {
         onDevicesRefreshedRef.current?.();
         setDiagnostics(dspEngine.getPipelineDiagnostics());
+        setBypassDiag(dspEngine.getBypassDiagnostics());
       });
     };
     md?.addEventListener?.('devicechange', handleDeviceChange);
@@ -316,6 +320,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       void enumerateAudioDevices().then(() => {
         onDevicesRefreshedRef.current?.();
         setDiagnostics(dspEngine.getPipelineDiagnostics());
+        setBypassDiag(dspEngine.getBypassDiagnostics());
       });
     };
     if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
@@ -342,11 +347,13 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
   useEffect(() => {
     if (!enabled) return;
     setDiagnostics(dspEngine.getPipelineDiagnostics());
+    setBypassDiag(dspEngine.getBypassDiagnostics());
   }, [enabled, dspEnabled, monitorSource.type, monitorSource.fileName, selectedInputKey, selectedOutputKey]);
 
   useEffect(() => {
     if (!enabled || !isAnySignalActive) {
       setIoLevels({ inputDb: -60, outputDb: -60 });
+      setBypassDiag(dspEngine.getBypassDiagnostics());
       return;
     }
     let raf = 0;
@@ -357,6 +364,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     raf = requestAnimationFrame(tick);
     const diagTimer = window.setInterval(() => {
       setDiagnostics(dspEngine.getPipelineDiagnostics());
+      setBypassDiag(dspEngine.getBypassDiagnostics());
     }, 350);
     return () => {
       cancelAnimationFrame(raf);
@@ -365,18 +373,23 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
   }, [enabled, isAnySignalActive]);
 
   const selectedInputDevice = useMemo(
-    () => allEndpoints.find((d) => d.selectionKey === selectedInputKey) ?? null,
-    [allEndpoints, selectedInputKey]
+    () => inputs.find((d) => d.selectionKey === selectedInputKey) ?? null,
+    [inputs, selectedInputKey]
   );
   const selectedOutputDevice = useMemo(
-    () => allEndpoints.find((d) => d.selectionKey === selectedOutputKey) ?? null,
-    [allEndpoints, selectedOutputKey]
+    () => outputs.find((d) => d.selectionKey === selectedOutputKey) ?? null,
+    [outputs, selectedOutputKey]
   );
 
   const isSameCableLoopback = useMemo(() => {
     if (!selectedInputDevice || !selectedOutputDevice) return false;
     return dspEngine.areEndpointsSameCable(selectedInputDevice, selectedOutputDevice);
   }, [selectedInputDevice, selectedOutputDevice]);
+
+  const isStereoMixSelected = useMemo(
+    () => isStereoMixLabel(selectedInputDevice?.label ?? '') || diagnostics.input.isStereoMix,
+    [selectedInputDevice, diagnostics.input.isStereoMix]
+  );
 
   const handleToggleDevModeClick = () => {
     const turningOn = !enabled;
@@ -389,14 +402,14 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
   const handleSelectInput = async (nextKey: string) => {
     setStatusMsg(null);
     onChangeInputKey(nextKey);
-    const chosen = allEndpoints.find((d) => d.selectionKey === nextKey);
+    const chosen = inputs.find((d) => d.selectionKey === nextKey);
     if (isVirtualInputActive && chosen) {
       setSwitchingInput(true);
       if (selectedOutputDevice && !selectedOutputDevice.deviceId.startsWith('unpermitted_')) {
         await syncOutputEndpointToDsp(selectedOutputDevice);
       }
       const realDeviceId = chosen.deviceId.startsWith('unpermitted_') ? '' : chosen.deviceId;
-      const res = await onStartVirtualInput(realDeviceId, chosen.label, chosen.kind);
+      const res = await onStartVirtualInput(realDeviceId, chosen.label, 'audioinput');
       setSwitchingInput(false);
       if (!res.ok) {
         setStatusMsg({
@@ -406,10 +419,11 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       } else {
         await enumerateAudioDevices();
         setStatusMsg({
-          text: `入力デバイスを切り替えました: ${res.label ?? chosen.label}`,
+          text: `入力デバイスを切り替えました [audioinput]: ${res.label ?? chosen.label}`,
         });
       }
       setDiagnostics(dspEngine.getPipelineDiagnostics());
+      setBypassDiag(dspEngine.getBypassDiagnostics());
     }
   };
 
@@ -418,11 +432,11 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     if (isVirtualInputActive) {
       onStopInput();
       setDiagnostics(dspEngine.getPipelineDiagnostics());
+      setBypassDiag(dspEngine.getBypassDiagnostics());
       return;
     }
 
-    const chosen =
-      allEndpoints.find((d) => d.selectionKey === selectedInputKey) ?? inputs[0] ?? outputs[0];
+    const chosen = inputs.find((d) => d.selectionKey === selectedInputKey) ?? inputs[0];
     if (!chosen) {
       await unlockAndScanAllDevices();
       return;
@@ -439,7 +453,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     }
 
     const realDeviceId = chosen.deviceId.startsWith('unpermitted_') ? '' : chosen.deviceId;
-    const res = await onStartVirtualInput(realDeviceId, chosen.label, chosen.kind);
+    const res = await onStartVirtualInput(realDeviceId, chosen.label, 'audioinput');
     setSwitchingInput(false);
     if (!res.ok) {
       setStatusMsg({
@@ -449,22 +463,23 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     } else {
       await enumerateAudioDevices();
       setStatusMsg({
-        text: `入力接続中: ${res.label ?? chosen.label}（EQ・FX適用中）`,
+        text: `入力接続中 [audioinput]: ${res.label ?? chosen.label}（${dspEnabled ? 'EQ・FX適用中' : 'BYPASS素通し'}）`,
       });
     }
     setDiagnostics(dspEngine.getPipelineDiagnostics());
+    setBypassDiag(dspEngine.getBypassDiagnostics());
   };
 
   const handleSelectOutput = async (nextKey: string) => {
     setStatusMsg(null);
-    const chosen = allEndpoints.find((d) => d.selectionKey === nextKey);
+    const chosen = outputs.find((d) => d.selectionKey === nextKey);
     if (!chosen) return;
     const realDeviceId = chosen.deviceId.startsWith('unpermitted_') ? '' : chosen.deviceId;
-    const res = await onChangeOutputDevice(realDeviceId, chosen.label, chosen.kind);
+    const res = await onChangeOutputDevice(realDeviceId, chosen.label, 'audiooutput');
     if (res.ok) {
       onSyncOutputKey(chosen.selectionKey);
       setStatusMsg({
-        text: `出力先を変更しました: ${res.resolvedLabel ?? chosen.label}`,
+        text: `出力先を変更しました [audiooutput]: ${res.resolvedLabel ?? chosen.label}`,
       });
     } else {
       setStatusMsg({
@@ -473,6 +488,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
       });
     }
     setDiagnostics(dspEngine.getPipelineDiagnostics());
+    setBypassDiag(dspEngine.getBypassDiagnostics());
   };
 
   const handleSelectAudioOutputPrompt = async () => {
@@ -495,6 +511,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
           setStatusMsg({ text: outRes.error, isError: true });
         }
         setDiagnostics(dspEngine.getPipelineDiagnostics());
+        setBypassDiag(dspEngine.getBypassDiagnostics());
       }
     } catch (err) {
       setStatusMsg({
@@ -518,11 +535,26 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     }
     const res = await dspEngine.verifySignalPath(selectedOutputKey);
     setDiagnostics(dspEngine.getPipelineDiagnostics());
+    setBypassDiag(dspEngine.getBypassDiagnostics());
     setVerifying(false);
     setStatusMsg({
       text: res.summary,
       isError: !res.ok,
     });
+  };
+
+  const handleLogBypassReport = () => {
+    const snap = dspEngine.logBypassReport();
+    setBypassDiag(snap);
+    const corrText = snap.correlation === null ? '無音待機' : `r=${snap.correlation.toFixed(4)}`;
+    setStatusMsg({
+      text: `バイパスPCM診断を記録しました (${corrText} · underrun=${snap.underrunCount} · clip=${snap.overflowCount})`,
+    });
+  };
+
+  const handleResetBypassCounters = () => {
+    dspEngine.resetBypassDiagnostics();
+    setBypassDiag(dspEngine.getBypassDiagnostics());
   };
 
   const dbToPct = (db: number) => Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
@@ -545,6 +577,31 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
     diagnostics.output.configuredDeviceId === selectedRawOutId;
   const outputStageOk = !diagnostics.output.lastError && outputSynced;
 
+  const formatConstraintFlag = (label: string, val: boolean | null) => {
+    if (val === false) {
+      return { text: `${label}:OFF`, warn: false, missing: false };
+    }
+    if (val === true) {
+      return { text: `${label}:ON`, warn: true, missing: false };
+    }
+    return { text: `${label}:--`, warn: false, missing: true };
+  };
+
+  const constraintFlags = [
+    formatConstraintFlag('AEC', bypassDiag.appliedConstraints.echoCancellation),
+    formatConstraintFlag('NS', bypassDiag.appliedConstraints.noiseSuppression),
+    formatConstraintFlag('AGC', bypassDiag.appliedConstraints.autoGainControl),
+    formatConstraintFlag('VI', bypassDiag.appliedConstraints.voiceIsolation),
+  ];
+
+  const srMismatch = Boolean(
+    bypassDiag.inputSampleRate && bypassDiag.inputSampleRate !== bypassDiag.dspSampleRate
+  );
+  const corrWarn =
+    !bypassDiag.dspEnabled &&
+    bypassDiag.correlation !== null &&
+    bypassDiag.correlation < 0.98;
+
   return (
     <div className="bg-[#16191E] rounded-[6px] p-3.5 flex flex-col gap-3">
       {/* Header Row: Developer Mode Toggle */}
@@ -557,7 +614,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             </span>
           </div>
           <div className="text-[12px] text-[#A1A8B3] mt-0.5">
-            Windowsの全入出力デバイス（CABLE Input / CABLE Output 等）を自動取得・選択
+            Windowsの録音[audioinput]・再生[audiooutput]デバイスを厳密分離して入出力構成
           </div>
         </div>
         <button
@@ -580,7 +637,7 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             <div className="flex items-center gap-1.5 text-[12px] text-[#A1A8B3]">
               <Cable className="w-3.5 h-3.5 text-[#4FA3C7] shrink-0" />
               <span className="font-tnum">
-                Windows取得: 録音 {inputs.length}台 / 再生 {outputs.length}台
+                Windows取得: 録音[audioinput] {inputs.length}台 / 再生[audiooutput] {outputs.length}台
               </span>
             </div>
             <button
@@ -594,54 +651,41 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             </button>
           </div>
 
-          {/* Registered Input Device Selector */}
+          {/* Registered Input Device Selector (Strictly audioinput ONLY) */}
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="dev-input-device" className="text-[12px] text-[#A1A8B3]">
-                入力デバイス（再生中も切替可）
+                入力デバイス [audioinput]（録音デバイスのみ）
               </label>
               <span className="text-[11px] font-tnum text-[#636B78]">
-                RAW PCM (AEC/NS/AGC OFF)
+                RAW PCM (AEC/NS/AGC/VI OFF)
               </span>
             </div>
             <div className="flex items-center gap-2">
               <select
                 id="dev-input-device"
-                value={allEndpoints.length > 0 ? selectedInputKey : ''}
+                value={selectedInputDevice ? selectedInputKey : ''}
                 onChange={(e) => void handleSelectInput(e.target.value)}
-                disabled={switchingInput || allEndpoints.length === 0}
+                disabled={switchingInput || inputs.length === 0}
                 className="flex-1 min-w-0 h-9 px-2.5 bg-[#0D0F12] border border-[#232730] focus:border-[#4FA3C7] rounded-[4px] text-[12px] text-[#F2F4F7] outline-none disabled:opacity-60"
               >
-                {allEndpoints.length === 0 ? (
-                  <option value="">入力デバイスが見つかりません</option>
+                {inputs.length === 0 ? (
+                  <option value="">録音デバイス (audioinput) が見つかりません</option>
                 ) : (
-                  <>
-                    {outputs.length > 0 && (
-                      <optgroup label="Windows 再生 / ケーブル入力 (CABLE Input 等)">
-                        {outputs.map((dev) => (
-                          <option key={dev.selectionKey} value={dev.selectionKey}>
-                            {dev.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                    {inputs.length > 0 && (
-                      <optgroup label="Windows 録音デバイス">
-                        {inputs.map((dev) => (
-                          <option key={dev.selectionKey} value={dev.selectionKey}>
-                            {dev.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </>
+                  <optgroup label="Windows 録音デバイス [audioinput] (CABLE Output / Stereo Mix 等)">
+                    {inputs.map((dev) => (
+                      <option key={dev.selectionKey} value={dev.selectionKey}>
+                        {dev.label}
+                      </option>
+                    ))}
+                  </optgroup>
                 )}
               </select>
 
               <button
                 type="button"
                 onClick={() => void handleToggleInputCapture()}
-                disabled={switchingInput || (!isVirtualInputActive && allEndpoints.length === 0)}
+                disabled={switchingInput || (!isVirtualInputActive && inputs.length === 0)}
                 className={`h-9 px-3 rounded-[4px] border text-[12px] font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors disabled:opacity-40 ${
                   isVirtualInputActive
                     ? 'bg-[#2B2316] border-[#C99E52] text-[#C99E52]'
@@ -661,13 +705,16 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
                 )}
               </button>
             </div>
+            <div className="text-[11px] text-[#636B78] leading-snug">
+              ※ 再生デバイス (Realtek Digital Output / CABLE Input 等) はgetUserMedia非対象です。REW→CABLE Input の信号を取り込む場合は <span className="text-[#A1A8B3]">CABLE Output</span> を選択してください。
+            </div>
           </div>
 
-          {/* Registered Output Device Selector */}
+          {/* Registered Output Device Selector (Strictly audiooutput ONLY) */}
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="dev-output-device" className="text-[12px] text-[#A1A8B3]">
-                出力デバイス
+                出力デバイス [audiooutput]（再生デバイスのみ）
               </label>
               <div className="flex items-center gap-2">
                 {supportsSelectAudioOutput && (
@@ -686,46 +733,43 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
             </div>
             <select
               id="dev-output-device"
-              value={allEndpoints.length > 0 ? selectedOutputKey : ''}
+              value={selectedOutputDevice ? selectedOutputKey : ''}
               onChange={(e) => void handleSelectOutput(e.target.value)}
-              disabled={!sinkSupported || allEndpoints.length === 0}
+              disabled={!sinkSupported || outputs.length === 0}
               className="w-full h-9 px-2.5 bg-[#0D0F12] border border-[#232730] focus:border-[#4FA3C7] rounded-[4px] text-[12px] text-[#F2F4F7] outline-none disabled:opacity-60"
             >
-              {allEndpoints.length === 0 ? (
+              {outputs.length === 0 ? (
                 <option value="">
-                  出力デバイスが見つかりません（全デバイス取得を実行してください）
+                  再生デバイス (audiooutput) が見つかりません（全デバイス取得を実行してください）
                 </option>
               ) : (
-                <>
-                  {outputs.length > 0 && (
-                    <optgroup label="Windows 再生デバイス (スピーカー / CABLE Input 等)">
-                      {outputs.map((dev) => (
-                        <option key={dev.selectionKey} value={dev.selectionKey}>
-                          {dev.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                  {inputs.length > 0 && (
-                    <optgroup label="Windows 録音 / ケーブル出力 (CABLE Output 等)">
-                      {inputs.map((dev) => (
-                        <option key={dev.selectionKey} value={dev.selectionKey}>
-                          {dev.label}
-                        </option>
-                      ))}
-                    </optgroup>
-                  )}
-                </>
+                <optgroup label="Windows 再生デバイス [audiooutput] (スピーカー / CABLE Input 等)">
+                  {outputs.map((dev) => (
+                    <option key={dev.selectionKey} value={dev.selectionKey}>
+                      {dev.label}
+                    </option>
+                  ))}
+                </optgroup>
               )}
             </select>
           </div>
+
+          {/* Stereo Mix Warning */}
+          {isStereoMixSelected && (
+            <div className="bg-[#2B2316] border border-[#C99E52] rounded-[4px] px-2.5 py-2 flex items-start gap-2 text-[12px] text-[#C99E52]">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                Stereo Mix は Windows 既定の再生デバイスのみ録音します（Realtek Digital Output が既定でない場合は無音、出力先も既定再生にするとフィードバック歪みが発生します）。REW測定には専用仮想ケーブル (例: 1系統目 CABLE Output → DSP → 2系統目 CABLE-B Input) の使用を推奨します。
+              </span>
+            </div>
+          )}
 
           {/* Same-cable Loopback Warning */}
           {isSameCableLoopback && (
             <div className="bg-[#2B2316] border border-[#C99E52] rounded-[4px] px-2.5 py-2 flex items-start gap-2 text-[12px] text-[#C99E52]">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
               <span>
-                入力と出力が同じ仮想ケーブルを指しています（信号ループ／無音の原因）。出力デバイスにはスピーカー・ヘッドホン、または別系統のケーブルを選択してください。
+                入力と出力が同じ仮想ケーブルを指しています（信号ループ／コムフィルタ歪みの原因）。出力デバイスには別系統のケーブルまたは物理スピーカーを選択してください。
               </span>
             </div>
           )}
@@ -859,6 +903,131 @@ export const DeveloperModePanel: React.FC<DeveloperModePanelProps> = ({
                 <div className="text-[#A1A8B3] truncate">
                   {selectedOutputDevice?.label ?? 'システム既定出力'}
                 </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Bypass PCM Verification Panel (DSP OFF Input vs Output Comparison) */}
+          <div className="bg-[#0D0F12] rounded-[4px] p-2.5 flex flex-col gap-2 text-[11px] font-tnum">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <span className="text-[#F2F4F7]">バイパスPCM診断（DSP OFF検証）</span>
+                <span className="text-[#636B78]">
+                  [{bypassDiag.probeMode === 'worklet' ? 'Worklet' : 'Analyser'}]
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleLogBypassReport}
+                  className="h-6 px-2 rounded-[4px] bg-[#1C2027] hover:bg-[#232730] border border-[#232730] text-[11px] text-[#4FA3C7] whitespace-nowrap"
+                >
+                  計測ログ記録
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResetBypassCounters}
+                  className="h-6 px-2 rounded-[4px] bg-[#1C2027] hover:bg-[#232730] border border-[#232730] text-[11px] text-[#A1A8B3] whitespace-nowrap"
+                >
+                  リセット
+                </button>
+              </div>
+            </div>
+
+            {/* Device IDs, Kinds, Sample Rate & Channels */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 border-t border-[#1C2027] pt-2">
+              <div className="flex flex-col gap-0.5 min-w-0">
+                <span className="text-[#636B78]">入力デバイスID / kind</span>
+                <span className="text-[#A1A8B3] truncate" title={bypassDiag.inputDeviceId}>
+                  [{bypassDiag.inputDeviceKind}] {bypassDiag.inputDeviceId}
+                </span>
+                <span
+                  className={
+                    srMismatch || bypassDiag.inputChannelCount === 1
+                      ? 'text-[#C99E52]'
+                      : 'text-[#A1A8B3]'
+                  }
+                >
+                  {bypassDiag.inputSampleRate ?? '--'}Hz / {bypassDiag.inputChannelCount ?? '--'}ch
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5 min-w-0">
+                <span className="text-[#636B78]">出力デバイスID / kind</span>
+                <span className="text-[#A1A8B3] truncate" title={bypassDiag.appliedSinkId}>
+                  [{bypassDiag.outputDeviceKind}] {bypassDiag.appliedSinkId}
+                </span>
+                <span className={srMismatch ? 'text-[#C99E52]' : 'text-[#A1A8B3]'}>
+                  DSP {bypassDiag.dspSampleRate}Hz / {bypassDiag.outputChannelCount}ch
+                </span>
+              </div>
+            </div>
+
+            {/* getSettings() Applied Input Processing Flags */}
+            <div className="flex items-center justify-between gap-2 flex-wrap border-t border-[#1C2027] pt-1.5">
+              <span className="text-[#636B78]">getSettings() 実適用:</span>
+              <div className="flex items-center gap-2 flex-wrap">
+                {constraintFlags.map((flag) => (
+                  <span
+                    key={flag.text}
+                    className={
+                      flag.warn
+                        ? 'text-[#C99E52]'
+                        : flag.missing
+                        ? 'text-[#636B78]'
+                        : 'text-[#4FA3C7]'
+                    }
+                  >
+                    {flag.text}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* Peak, RMS, Correlation, Underrun/Overflow */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 border-t border-[#1C2027] pt-1.5">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-[#636B78]">入力 Peak / RMS</span>
+                <span className="text-[#F2F4F7]">
+                  {bypassDiag.active
+                    ? `${bypassDiag.inputPeakDb.toFixed(1)} / ${bypassDiag.inputRmsDb.toFixed(1)} dB`
+                    : '-- / -- dB'}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5">
+                <span className="text-[#636B78]">出力 Peak / RMS</span>
+                <span className="text-[#4FA3C7]">
+                  {bypassDiag.active
+                    ? `${bypassDiag.outputPeakDb.toFixed(1)} / ${bypassDiag.outputRmsDb.toFixed(1)} dB`
+                    : '-- / -- dB'}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5">
+                <span className="text-[#636B78]">入出力PCM相関係数</span>
+                <span
+                  className={
+                    bypassDiag.correlation === null
+                      ? 'text-[#A1A8B3]'
+                      : corrWarn
+                      ? 'text-[#C99E52]'
+                      : 'text-[#4FA3C7]'
+                  }
+                >
+                  {bypassDiag.correlation === null
+                    ? '無音待機'
+                    : `${bypassDiag.correlation.toFixed(4)} (${bypassDiag.lagSamples}smp)`}
+                </span>
+              </div>
+              <div className="flex flex-col gap-0.5">
+                <span className="text-[#636B78]">欠落 / Clip回数</span>
+                <span
+                  className={
+                    bypassDiag.underrunCount > 0 || bypassDiag.overflowCount > 0
+                      ? 'text-[#C99E52]'
+                      : 'text-[#A1A8B3]'
+                  }
+                >
+                  {bypassDiag.underrunCount}回 / {bypassDiag.overflowCount}回
+                </span>
               </div>
             </div>
           </div>
